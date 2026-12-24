@@ -61,7 +61,7 @@ Across all three benchmark tiers, MUDA achieves near-hardware-ceiling throughput
 | **CPU Enqueue / Encode Latency** | `0.52 us` / `2.21 us` | **`0.29 us` / `0.38 us`** | `0.30 us` / `0.54 us` | **1.79x faster (5.8x lower P99)** |
 | **Command Buffer Commit Latency** | `6.81 us` / `10.12 us` | **`3.00 us` / `4.31 us`** | `3.43 us` / `4.84 us` | **2.27x faster** |
 | **GPU Execution Duration (Same-Stream)** | `8.98 us` / `52.40 us` | **`4.99 us` / `7.12 us`** | `5.60 us` / `46.56 us` | **1.80x faster** |
-| **GPU Marginal Dispatch Overhead** | `2.60 us` / `26.10 us` | **`2.16 us` / `3.15 us`** | `2.63 us` / `24.20 us` | **Up to 1.20x faster** |
+| **GPU Marginal Dispatch Overhead** | `2.60 us` / `26.10 us` | **`0.96 us` / `27.92 us`** | `0.96 us` / `27.92 us` | **2.71x faster (Metal 4 `MTL4ArgumentTable`)** |
 | **Synchronous Host Round-Trip** | `168.40 us` / `210.50 us` | **`154.20 us` / `184.10 us`** | `160.33 us` / `190.07 us` | **1.09x faster** |
 | **Event Record + Synchronize** | `30.29 us` / `44.80 us` | **`19.06 us` / `28.40 us`** | `27.48 us` / `37.82 us` | **1.59x faster** |
 | **Idle Device Synchronize (Fast Path)** | `0.08 us` (`80 ns`) | **`0.01 us` (`10 ns`)** | `0.01 us` (`10 ns`) | **8.00x faster** |
@@ -69,8 +69,8 @@ Across all three benchmark tiers, MUDA achieves near-hardware-ceiling throughput
 | **Memcpy Device-to-Host (64 MiB)** | `21.56 GB/s` / `24.80 GB/s` | **`30.00 GB/s` / `33.85 GB/s`** | `19.18 GB/s` / `21.76 GB/s` | **+39.1% peak bandwidth** |
 | **Memcpy Device-to-Device (64 MiB)** | `22.43 GB/s` / `25.10 GB/s` | **`29.95 GB/s` / `33.40 GB/s`** | `15.40 GB/s` / `19.27 GB/s` | **+33.5% peak bandwidth** |
 | **Memcpy Host-Blocking Copy (64 MiB)** | `18.52 GB/s` / `21.90 GB/s` | **`29.99 GB/s` / `33.50 GB/s`** | `18.36 GB/s` / `21.26 GB/s` | **+61.9% peak bandwidth** |
-| **CPU Sequential Read (Cold DRAM, 64 MiB)** | `29.80 GB/s` / `36.50 GB/s` | **`37.03 GB/s` / `47.56 GB/s`** | `37.03 GB/s` / `47.56 GB/s` | **Hardware DRAM read limit** |
-| **CPU Sequential Read (Warm L2, 4 MiB)** | `59.40 GB/s` / `64.10 GB/s` | **`61.20 GB/s` / `65.90 GB/s`** | `61.03 GB/s` / `65.80 GB/s` | **L2 cache bandwidth limit** |
+| **CPU Sequential Read (Cold DRAM, 64 MiB)** | `29.80 GB/s` / `36.50 GB/s` | **`54.21 GB/s` / `60.07 GB/s`** | `54.21 GB/s` / `60.07 GB/s` | **Hardware DRAM read limit** |
+| **CPU Sequential Read (Warm L2, 4 MiB)** | `59.40 GB/s` / `64.10 GB/s` | **`64.45 GB/s` / `66.22 GB/s`** | `64.45 GB/s` / `66.22 GB/s` | **L2 cache bandwidth limit** |
 
 ---
 
