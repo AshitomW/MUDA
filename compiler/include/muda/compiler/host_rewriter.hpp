@@ -30,7 +30,7 @@ struct HostRewriteResult {
 [[nodiscard]] HostRewriteResult RewriteHostCudaToCpp(
     std::string_view cuda_source, std::span<const TranslatedKernel> kernels,
     std::span<const std::uint8_t> metallib_bytes, std::string_view msl_source = {},
-    CompilerFrontend frontend = CompilerFrontend::kClang);
+    CompilerFrontend frontend = CompilerFrontend::kClang, const TranslationOptions& options = {});
 
 [[deprecated("Replaced by Clang LibTooling frontend; enable with -DMUDA_ENABLE_LEGACY_COMPILER=ON")]]
 [[nodiscard]] HostRewriteResult RewriteHostCudaToCppLegacy(

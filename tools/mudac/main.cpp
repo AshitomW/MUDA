@@ -64,6 +64,26 @@ void AppendCommaSeparated(std::string_view csv, std::vector<std::string>* target
   }
 }
 
+void AppendLinkerOptions(std::string_view csv, std::vector<std::string>* target) {
+  std::size_t start = 0;
+  while (start <= csv.size()) {
+    const std::size_t comma = csv.find(',', start);
+    const std::string_view token =
+        (comma == std::string_view::npos) ? csv.substr(start) : csv.substr(start, comma - start);
+    if (!token.empty()) {
+      if (StartsWith(token, "-Wl,")) {
+        target->emplace_back(token);
+      } else {
+        target->push_back("-Wl," + std::string(token));
+      }
+    }
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    start = comma + 1;
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -233,10 +253,20 @@ int main(int argc, char** argv) {
         std::cerr << "mudac: missing argument for " << argument << "\n";
         return 2;
       }
-      AppendCommaSeparated(argv[++index], &options.linker_flags);
+      AppendLinkerOptions(argv[++index], &options.linker_flags);
       continue;
     }
-    if (StartsWith(argument, "-Xlinker=") || StartsWith(argument, "-Wl,")) {
+    if (StartsWith(argument, "-Xlinker=")) {
+      AppendLinkerOptions(argument.substr(std::string_view("-Xlinker=").size()),
+                          &options.linker_flags);
+      continue;
+    }
+    if (StartsWith(argument, "--linker-options=")) {
+      AppendLinkerOptions(argument.substr(std::string_view("--linker-options=").size()),
+                          &options.linker_flags);
+      continue;
+    }
+    if (StartsWith(argument, "-Wl,")) {
       options.linker_flags.emplace_back(argument);
       continue;
     }
@@ -288,9 +318,9 @@ int main(int argc, char** argv) {
     if (argument == "-gencode" || argument == "--generate-code" || argument == "-arch" ||
         argument == "--gpu-architecture" || argument == "-code" || argument == "--gpu-code" ||
         argument == "-Xptxas" || argument == "--ptxas-options" || argument == "-Xnvlink" ||
-        argument == "-cudart" || argument == "-ccbin" || argument == "--compiler-bindir" ||
-        argument == "--diag-suppress" || argument == "-diag-suppress" ||
-        argument == "--Ofast-compile") {
+        argument == "-Xcudafe" || argument == "-cudart" || argument == "-ccbin" ||
+        argument == "--compiler-bindir" || argument == "--diag-suppress" ||
+        argument == "-diag-suppress" || argument == "--Ofast-compile") {
       if (index + 1 < argc) {
         ++index;
       }
@@ -302,7 +332,7 @@ int main(int argc, char** argv) {
         StartsWith(argument, "-arch=") || StartsWith(argument, "--gpu-architecture=") ||
         StartsWith(argument, "-gencode=") || StartsWith(argument, "--generate-code=") ||
         StartsWith(argument, "-Xptxas=") || StartsWith(argument, "--ptxas-options=") ||
-        StartsWith(argument, "--expt-") || StartsWith(argument, "-Xcudafe") ||
+        StartsWith(argument, "--expt-") || StartsWith(argument, "-Xcudafe=") ||
         StartsWith(argument, "--Ofast-compile=") || StartsWith(argument, "-Ofast-compile=") ||
         StartsWith(argument, "--diag-suppress=") || argument == "-Wno-deprecated-gpu-targets" ||
         argument == "-rdc=true" || argument == "-rdc=false" || argument == "-w") {

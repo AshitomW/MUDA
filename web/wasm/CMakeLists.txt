@@ -29,6 +29,11 @@ target_include_directories(muda_compiler PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
+target_compile_definitions(muda_compiler PRIVATE
+  MUDA_USE_CLANG_FRONTEND=0
+  MUDA_ENABLE_LEGACY_COMPILER=1
+)
+
 target_compile_options(muda_compiler PRIVATE -O3 -flto)
 
 target_link_options(muda_compiler PRIVATE

@@ -331,6 +331,7 @@ BuildMetallibResult BuildOrLoadMetallib(const IntermediateArtifacts& artifacts,
         .optimization = options.optimization,
         .dependencies_hash = dep_hash,
         .frontend_id = CompilerFrontendName(options.frontend),
+        .fp64_policy = options.fp64_policy,
     };
     cache_key = ArtifactCache::ComputeKey(key_input);
     if (cache.CopyCachedMetallibTo(cache_key, artifacts.metallib_path)) {
@@ -362,7 +363,8 @@ static DiagnosticCode PrepareHostSource(const std::string& source,
                                         const IntermediateArtifacts& artifacts,
                                         std::string_view msl_source,
                                         const std::vector<std::uint8_t>* preloaded_metallib,
-                                        CompilerFrontend frontend) {
+                                        CompilerFrontend frontend,
+                                        const TranslationOptions& trans_options) {
   std::vector<std::uint8_t> metallib_bytes;
   if (preloaded_metallib != nullptr && !preloaded_metallib->empty()) {
     metallib_bytes = *preloaded_metallib;
@@ -375,8 +377,8 @@ static DiagnosticCode PrepareHostSource(const std::string& source,
     kernels_list.push_back(translation.kernel);
   }
 
-  const HostRewriteResult host_rewritten =
-      RewriteHostCudaToCpp(source, kernels_list, metallib_bytes, msl_source, frontend);
+  const HostRewriteResult host_rewritten = RewriteHostCudaToCpp(
+      source, kernels_list, metallib_bytes, msl_source, frontend, trans_options);
   if (!host_rewritten.ok()) {
     return host_rewritten.code;
   }
@@ -505,8 +507,17 @@ CompileResult Compile(const CompileOptions& options) {
     return Failure(DiagnosticCode::kCannotOpenInput);
   }
 
-  const TranslationOptions trans_options{.fp64_policy = options.fp64_policy,
-                                         .frontend = options.frontend};
+  TranslationOptions trans_options{
+      .fp64_policy = options.fp64_policy,
+      .frontend = options.frontend,
+      .defines = options.defines,
+      .input_dir = options.input.has_parent_path() ? options.input.parent_path().string()
+                                                   : std::string{},
+  };
+  trans_options.include_dirs.reserve(options.include_dirs.size());
+  for (const auto& inc : options.include_dirs) {
+    trans_options.include_dirs.push_back(inc.string());
+  }
   TranslationResult translation;
   if (options.input.extension() == ".ptx") {
     translation = ptx::TranslatePtxToMsl(source, trans_options);
@@ -572,7 +583,7 @@ CompileResult Compile(const CompileOptions& options) {
   const DiagnosticCode host_prep_code = PrepareHostSource(
       source, translation, artifacts, msl_source,
       metallib_result.metallib_bytes.empty() ? nullptr : &metallib_result.metallib_bytes,
-      options.frontend);
+      options.frontend, trans_options);
   if (host_prep_code != DiagnosticCode::kOk) {
     return Failure(host_prep_code);
   }

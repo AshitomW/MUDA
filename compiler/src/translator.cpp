@@ -166,7 +166,8 @@ TranslationResult TranslateCudaToMsl(std::string_view source, const TranslationO
 HostRewriteResult RewriteHostCudaToCpp(std::string_view cuda_source,
                                        std::span<const TranslatedKernel> kernels,
                                        std::span<const std::uint8_t> metallib_bytes,
-                                       std::string_view msl_source, CompilerFrontend frontend) {
+                                       std::string_view msl_source, CompilerFrontend frontend,
+                                       const TranslationOptions& options) {
   if (frontend == CompilerFrontend::kLegacy) {
 #if MUDA_ENABLE_LEGACY_COMPILER
 #pragma clang diagnostic push
@@ -180,7 +181,7 @@ HostRewriteResult RewriteHostCudaToCpp(std::string_view cuda_source,
 
 #if MUDA_USE_CLANG_FRONTEND
   return clang_frontend::RewriteHostCudaToCppWithClang(cuda_source, kernels, metallib_bytes,
-                                                       msl_source);
+                                                       msl_source, options);
 #elif MUDA_ENABLE_LEGACY_COMPILER
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"

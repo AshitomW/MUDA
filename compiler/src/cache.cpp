@@ -31,6 +31,20 @@ constexpr std::uint64_t FnV1a64(std::string_view bytes, std::uint64_t seed) noex
   return hash;
 }
 
+constexpr bool IsValidHexCacheKey(std::string_view key) noexcept {
+  if (key.empty() || key.size() > 128u) {
+    return false;
+  }
+  for (const char ch : key) {
+    const bool is_hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                        (ch >= 'A' && ch <= 'F');
+    if (!is_hex) {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::string ToHex64(std::uint64_t value) {
   constexpr std::array<char, 16> kHexDigits = {'0', '1', '2', '3', '4', '5', '6', '7',
                                                '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
@@ -144,10 +158,13 @@ std::string ArtifactCache::ComputeKey(const CacheKeyInput& input) noexcept {
 
   const std::string_view opt_flag = OptimizationLevelFlag(input.optimization);
   const std::string_view std_flag = MetalStandardFlag(input.metal_standard);
+  const std::string_view fp64_flag = Fp64PolicyName(input.fp64_policy);
 
   std::uint64_t h1 = FnV1a64(input.muda_version, kBasis1);
   h1 = FnV1a64("|", h1);
   h1 = FnV1a64(input.frontend_id, h1);
+  h1 = FnV1a64("|", h1);
+  h1 = FnV1a64(fp64_flag, h1);
   h1 = FnV1a64("|", h1);
   h1 = FnV1a64(input.toolchain_version, h1);
   h1 = FnV1a64("|", h1);
@@ -168,6 +185,8 @@ std::string ArtifactCache::ComputeKey(const CacheKeyInput& input) noexcept {
   h2 = FnV1a64(opt_flag, h2);
   h2 = FnV1a64("|", h2);
   h2 = FnV1a64(input.toolchain_version, h2);
+  h2 = FnV1a64("|", h2);
+  h2 = FnV1a64(fp64_flag, h2);
   h2 = FnV1a64("|", h2);
   h2 = FnV1a64(input.frontend_id, h2);
   h2 = FnV1a64("|", h2);
@@ -193,14 +212,20 @@ std::string ArtifactCache::ComputeDependencyHash(
 }
 
 std::filesystem::path ArtifactCache::EntryPath(std::string_view key) const {
+  if (!IsValidHexCacheKey(key)) {
+    return {};
+  }
   return root_dir_ / std::string(key) / "artifact.metallib";
 }
 
 std::optional<std::vector<std::uint8_t>> ArtifactCache::Lookup(std::string_view key) const {
-  if (root_dir_.empty() || key.empty()) {
+  if (root_dir_.empty() || !IsValidHexCacheKey(key)) {
     return std::nullopt;
   }
   const std::filesystem::path path = EntryPath(key);
+  if (path.empty()) {
+    return std::nullopt;
+  }
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) {
     return std::nullopt;
@@ -226,10 +251,13 @@ std::optional<std::vector<std::uint8_t>> ArtifactCache::Lookup(std::string_view 
 
 bool ArtifactCache::Store(std::string_view key,
                           std::span<const std::uint8_t> metallib_bytes) const {
-  if (root_dir_.empty() || key.empty() || metallib_bytes.size() <= 4) {
+  if (root_dir_.empty() || !IsValidHexCacheKey(key) || metallib_bytes.size() <= 4) {
     return false;
   }
   const std::filesystem::path entry_file = EntryPath(key);
+  if (entry_file.empty()) {
+    return false;
+  }
   const std::filesystem::path entry_dir = entry_file.parent_path();
 
   std::error_code ec;
@@ -265,14 +293,26 @@ bool ArtifactCache::Store(std::string_view key,
 
 bool ArtifactCache::CopyCachedMetallibTo(std::string_view key,
                                          const std::filesystem::path& destination) const {
-  if (root_dir_.empty() || key.empty()) {
+  if (root_dir_.empty() || !IsValidHexCacheKey(key)) {
     return false;
   }
   const std::filesystem::path src = EntryPath(key);
+  if (src.empty()) {
+    return false;
+  }
   std::error_code ec;
   const std::uintmax_t sz = std::filesystem::file_size(src, ec);
   if (ec || sz <= 4u) {
     return false;
+  }
+  {
+    std::ifstream file(src, std::ios::binary);
+    std::array<char, 4> magic{};
+    file.read(magic.data(), 4);
+    if (!file || magic[0] != 'M' || magic[1] != 'T' || magic[2] != 'L' || magic[3] != 'B') {
+      std::filesystem::remove(src, ec);
+      return false;
+    }
   }
   std::filesystem::copy_file(src, destination, std::filesystem::copy_options::overwrite_existing,
                              ec);

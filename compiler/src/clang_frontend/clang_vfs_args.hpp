@@ -37,6 +37,7 @@
 #pragma clang diagnostic pop
 
 #include "cuda_builtin_preamble.hpp"
+#include "muda/compiler/translator.hpp"
 
 namespace muda::compiler::clang_frontend {
 
@@ -54,7 +55,8 @@ namespace muda::compiler::clang_frontend {
   return overlay;
 }
 
-[[nodiscard]] inline std::vector<std::string> BuildClangCudaArgs(bool device_only) {
+[[nodiscard]] inline std::vector<std::string> BuildClangCudaArgs(
+    bool device_only, const TranslationOptions& options = {}) {
   std::vector<std::string> args = {
       "muda-clang",
       "-x",
@@ -87,6 +89,26 @@ namespace muda::compiler::clang_frontend {
   args.emplace_back("-isystem");
   args.emplace_back(MUDA_DEFAULT_RUNTIME_INCLUDE_DIR);
 #endif
+  if (!options.input_dir.empty()) {
+    args.emplace_back("-I");
+    args.emplace_back(options.input_dir);
+  }
+  for (const std::string& inc : options.include_dirs) {
+    if (!inc.empty()) {
+      args.emplace_back("-I");
+      args.emplace_back(inc);
+    }
+  }
+  for (const std::string& def : options.defines) {
+    if (def.empty()) {
+      continue;
+    }
+    if (def.starts_with("-D") || def.starts_with("-U")) {
+      args.emplace_back(def);
+    } else {
+      args.emplace_back("-D" + def);
+    }
+  }
 
   args.emplace_back("-include");
   args.emplace_back(std::string(kVirtualPreamblePath));
@@ -94,9 +116,17 @@ namespace muda::compiler::clang_frontend {
   return args;
 }
 
+struct ClangErrorDiagnostic {
+  bool in_main_file = false;
+  unsigned offset = 0;
+  std::string message;
+};
+
 [[nodiscard]] inline bool RunClangFrontendAction(
     std::string_view input_source, bool device_only,
-    std::unique_ptr<clang::FrontendAction> action, std::string* out_diag = nullptr) {
+    std::unique_ptr<clang::FrontendAction> action,
+    std::vector<ClangErrorDiagnostic>* out_errors = nullptr,
+    const TranslationOptions& options = {}) {
   auto vfs = MakeVirtualCudaVfs(input_source);
   auto file_mgr = llvm::makeIntrusiveRefCnt<clang::FileManager>(clang::FileSystemOptions{}, vfs);
   auto pch_ops = std::make_shared<clang::PCHContainerOperations>();
@@ -104,24 +134,37 @@ namespace muda::compiler::clang_frontend {
   // Suppress default "N errors generated" summary printed to stderr by clang::tooling.
   class QuietDiagConsumer : public clang::DiagnosticConsumer {
    public:
-    explicit QuietDiagConsumer(std::string* out) : out_(out) {}
+    explicit QuietDiagConsumer(std::vector<ClangErrorDiagnostic>* out) : out_(out) {}
     void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
                           const clang::Diagnostic& info) override {
       clang::DiagnosticConsumer::HandleDiagnostic(level, info);
       if (out_ != nullptr && level >= clang::DiagnosticsEngine::Error) {
         llvm::SmallString<128> msg;
         info.FormatDiagnostic(msg);
-        out_->append(msg.data(), msg.size());
-        out_->push_back('\n');
+        bool in_main_file = false;
+        unsigned offset = 0;
+        if (info.hasSourceManager() && info.getLocation().isValid()) {
+          const clang::SourceManager& sm = info.getSourceManager();
+          const clang::SourceLocation exp = sm.getExpansionLoc(info.getLocation());
+          if (exp.isValid() && sm.isInMainFile(exp)) {
+            in_main_file = true;
+            offset = sm.getFileOffset(exp);
+          }
+        }
+        out_->push_back(ClangErrorDiagnostic{
+            .in_main_file = in_main_file,
+            .offset = offset,
+            .message = std::string(msg.data(), msg.size()),
+        });
       }
     }
 
    private:
-    std::string* out_;
+    std::vector<ClangErrorDiagnostic>* out_;
   };
-  QuietDiagConsumer quiet_consumer(out_diag);
+  QuietDiagConsumer quiet_consumer(out_errors);
 
-  const std::vector<std::string> args = BuildClangCudaArgs(device_only);
+  const std::vector<std::string> args = BuildClangCudaArgs(device_only, options);
   clang::tooling::ToolInvocation invocation(args, std::move(action), file_mgr.get(), pch_ops);
   invocation.setDiagnosticConsumer(&quiet_consumer);
   const bool ok = invocation.run();

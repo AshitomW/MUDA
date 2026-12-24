@@ -344,20 +344,33 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
 
   bool TraverseDeclStmt(clang::DeclStmt* stmt) {
     if (ShouldStop() || stmt == nullptr || !IsFromMainFile(sm_, stmt->getBeginLoc())) {
-      return ShouldStop() ? false : clang::RecursiveASTVisitor<BodyLoweringVisitor>::TraverseDeclStmt(stmt);
+      return ShouldStop() ? false
+                          : clang::RecursiveASTVisitor<BodyLoweringVisitor>::TraverseDeclStmt(stmt);
     }
+    bool has_shared = false;
     for (clang::Decl* d : stmt->decls()) {
       if (const auto* vd = llvm::dyn_cast<clang::VarDecl>(d)) {
         if (vd->hasAttr<clang::CUDASharedAttr>()) {
-          const clang::SourceLocation begin = sm_.getExpansionLoc(stmt->getBeginLoc());
-          clang::SourceLocation end = sm_.getExpansionLoc(stmt->getEndLoc());
-          end = clang::Lexer::getLocForEndOfToken(end, 0, sm_, lang_opts_);
-          if (begin.isValid() && end.isValid()) {
-            rewriter_.RemoveText(clang::CharSourceRange::getCharRange(begin, end));
-          }
-          return VisitVarDecl(const_cast<clang::VarDecl*>(vd));
+          has_shared = true;
+          break;
         }
       }
+    }
+    if (has_shared) {
+      const clang::SourceLocation begin = sm_.getExpansionLoc(stmt->getBeginLoc());
+      clang::SourceLocation end = sm_.getExpansionLoc(stmt->getEndLoc());
+      end = clang::Lexer::getLocForEndOfToken(end, 0, sm_, lang_opts_);
+      if (begin.isValid() && end.isValid()) {
+        rewriter_.RemoveText(clang::CharSourceRange::getCharRange(begin, end));
+      }
+      for (clang::Decl* d : stmt->decls()) {
+        if (auto* vd = llvm::dyn_cast<clang::VarDecl>(d)) {
+          if (!VisitVarDecl(vd) || ShouldStop()) {
+            return false;
+          }
+        }
+      }
+      return true;
     }
     return clang::RecursiveASTVisitor<BodyLoweringVisitor>::TraverseDeclStmt(stmt);
   }
@@ -371,9 +384,8 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
       error_ = DiagnosticCode::kFunctionPointerUnsupported;
       return false;
     }
-    // Only replace outermost simple spellings (avoid replacing inside pointer/const wrappers).
+    // Only replace outermost simple spellings (avoid Elaborated wrappers duplicating inner edits).
     if (tl.getTypeLocClass() != clang::TypeLoc::Builtin &&
-        tl.getTypeLocClass() != clang::TypeLoc::Elaborated &&
         tl.getTypeLocClass() != clang::TypeLoc::Typedef &&
         tl.getTypeLocClass() != clang::TypeLoc::Record) {
       return true;
@@ -693,12 +705,42 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
 
  private:
   void ReplaceRange(clang::SourceRange range, std::string_view replacement) {
-    const clang::SourceLocation begin = sm_.getExpansionLoc(range.getBegin());
-    const clang::SourceLocation end =
-        clang::Lexer::getLocForEndOfToken(sm_.getExpansionLoc(range.getEnd()), 0, sm_, lang_opts_);
-    if (!begin.isValid() || !end.isValid()) {
+    clang::SourceLocation raw_begin = range.getBegin();
+    clang::SourceLocation raw_end = range.getEnd();
+    if (!raw_begin.isValid() || !raw_end.isValid()) {
       return;
     }
+
+    clang::SourceLocation begin;
+    clang::SourceLocation end;
+    if (raw_begin.isMacroID() || raw_end.isMacroID()) {
+      if (sm_.isMacroArgExpansion(raw_begin) && sm_.isMacroArgExpansion(raw_end)) {
+        begin = sm_.getSpellingLoc(raw_begin);
+        end = clang::Lexer::getLocForEndOfToken(sm_.getSpellingLoc(raw_end), 0, sm_, lang_opts_);
+      } else {
+        // Avoid clobbering a macro invocation token with a partial sub-expression replacement.
+        error_ = DiagnosticCode::kUnsupportedConstruct;
+        return;
+      }
+    } else {
+      begin = sm_.getExpansionLoc(raw_begin);
+      end = clang::Lexer::getLocForEndOfToken(sm_.getExpansionLoc(raw_end), 0, sm_, lang_opts_);
+    }
+
+    if (!begin.isValid() || !end.isValid() || sm_.getFileID(begin) != sm_.getFileID(end)) {
+      return;
+    }
+    const unsigned start_off = sm_.getFileOffset(begin);
+    const unsigned end_off = sm_.getFileOffset(end);
+    if (end_off < start_off) {
+      return;
+    }
+    for (const auto& [rs, re] : replaced_intervals_) {
+      if (start_off < re && rs < end_off) {
+        return;
+      }
+    }
+    replaced_intervals_.emplace_back(start_off, end_off);
     rewriter_.ReplaceText(clang::CharSourceRange::getCharRange(begin, end), replacement);
   }
 
@@ -729,17 +771,20 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
   Fp64Policy fp64_policy_;
   std::vector<mmir::SharedAllocation>* out_shared_;
   std::unordered_set<std::string> shared_names_;
+  std::vector<std::pair<unsigned, unsigned>> replaced_intervals_;
   DiagnosticCode error_ = DiagnosticCode::kOk;
 };
 
 class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractorVisitor> {
  public:
-  DeviceExtractorVisitor(clang::ASTContext& ctx, Fp64Policy fp64_policy, mmir::Module* out_module)
+  DeviceExtractorVisitor(clang::ASTContext& ctx, Fp64Policy fp64_policy, mmir::Module* out_module,
+                         std::vector<std::pair<unsigned, unsigned>>* out_device_ranges)
       : ctx_(ctx),
         sm_(ctx.getSourceManager()),
         lang_opts_(ctx.getLangOpts()),
         fp64_policy_(fp64_policy),
-        module_(out_module) {}
+        module_(out_module),
+        device_ranges_(out_device_ranges) {}
 
   [[nodiscard]] DiagnosticCode error() const noexcept { return error_; }
 
@@ -767,7 +812,14 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
     if (!IsFromMainFile(sm_, decl->getLocation())) {
       return true;
     }
-    // Skip uninstantiated template patterns; concrete instantiations are visited via
+    // Reject templated __global__ kernels explicitly until full monomorphization is supported.
+    if (decl->hasAttr<clang::CUDAGlobalAttr>() &&
+        (decl->getDescribedFunctionTemplate() != nullptr ||
+         decl->isFunctionTemplateSpecialization())) {
+      error_ = DiagnosticCode::kUnsupportedConstruct;
+      return false;
+    }
+    // Skip uninstantiated __device__ template patterns; concrete instantiations are visited via
     // shouldVisitTemplateInstantiations() == true.
     if (decl->getDescribedFunctionTemplate() != nullptr) {
       return true;
@@ -784,6 +836,19 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
                             std::to_string(sm_.getFileOffset(sm_.getExpansionLoc(decl->getLocation())));
     if (!seen_.insert(key).second) {
       return true;
+    }
+
+    if (device_ranges_ != nullptr) {
+      const clang::SourceLocation begin = sm_.getExpansionLoc(decl->getBeginLoc());
+      const clang::SourceLocation end = clang::Lexer::getLocForEndOfToken(
+          sm_.getExpansionLoc(decl->getEndLoc()), 0, sm_, lang_opts_);
+      if (begin.isValid() && end.isValid() && sm_.isInMainFile(begin) && sm_.isInMainFile(end)) {
+        const unsigned start_off = sm_.getFileOffset(begin);
+        const unsigned end_off = sm_.getFileOffset(end);
+        if (end_off >= start_off) {
+          device_ranges_->emplace_back(start_off, end_off);
+        }
+      }
     }
 
     // Detect dynamic parallelism inside body before Clang drops invalid call nodes.
@@ -943,6 +1008,7 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
   const clang::LangOptions& lang_opts_;
   Fp64Policy fp64_policy_;
   mmir::Module* module_;
+  std::vector<std::pair<unsigned, unsigned>>* device_ranges_;
   std::unordered_set<std::string> seen_;
   DiagnosticCode error_ = DiagnosticCode::kOk;
 };
@@ -950,8 +1016,9 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
 class DeviceExtractorConsumer : public clang::ASTConsumer {
  public:
   DeviceExtractorConsumer(clang::ASTContext& ctx, Fp64Policy fp64_policy, mmir::Module* out_module,
+                          std::vector<std::pair<unsigned, unsigned>>* out_device_ranges,
                           DiagnosticCode* out_error)
-      : visitor_(ctx, fp64_policy, out_module), out_error_(out_error) {}
+      : visitor_(ctx, fp64_policy, out_module, out_device_ranges), out_error_(out_error) {}
 
   void HandleTranslationUnit(clang::ASTContext& ctx) override {
     visitor_.TraverseDecl(ctx.getTranslationUnitDecl());
@@ -965,18 +1032,24 @@ class DeviceExtractorConsumer : public clang::ASTConsumer {
 
 class DeviceExtractorAction : public clang::ASTFrontendAction {
  public:
-  DeviceExtractorAction(Fp64Policy fp64_policy, mmir::Module* out_module, DiagnosticCode* out_error)
-      : fp64_policy_(fp64_policy), module_(out_module), out_error_(out_error) {}
+  DeviceExtractorAction(Fp64Policy fp64_policy, mmir::Module* out_module,
+                        std::vector<std::pair<unsigned, unsigned>>* out_device_ranges,
+                        DiagnosticCode* out_error)
+      : fp64_policy_(fp64_policy),
+        module_(out_module),
+        device_ranges_(out_device_ranges),
+        out_error_(out_error) {}
 
   std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance& compiler,
                                                         llvm::StringRef) override {
     return std::make_unique<DeviceExtractorConsumer>(compiler.getASTContext(), fp64_policy_,
-                                                     module_, out_error_);
+                                                     module_, device_ranges_, out_error_);
   }
 
  private:
   Fp64Policy fp64_policy_;
   mmir::Module* module_;
+  std::vector<std::pair<unsigned, unsigned>>* device_ranges_;
   DiagnosticCode* out_error_;
 };
 
@@ -990,9 +1063,11 @@ TranslationResult TranslateCudaToMslWithClang(std::string_view source,
   ExtractUserIncludes(source, &module.includes);
 
   DiagnosticCode extract_error = DiagnosticCode::kOk;
-  std::string diagnostics;
-  auto action = std::make_unique<DeviceExtractorAction>(options.fp64_policy, &module, &extract_error);
-  (void)RunClangFrontendAction(source, /*device_only=*/true, std::move(action), &diagnostics);
+  std::vector<std::pair<unsigned, unsigned>> device_ranges;
+  std::vector<ClangErrorDiagnostic> errors;
+  auto action = std::make_unique<DeviceExtractorAction>(options.fp64_policy, &module,
+                                                        &device_ranges, &extract_error);
+  (void)RunClangFrontendAction(source, /*device_only=*/true, std::move(action), &errors, options);
 
   if (extract_error != DiagnosticCode::kOk) {
     result.code = extract_error;
@@ -1001,13 +1076,30 @@ TranslationResult TranslateCudaToMslWithClang(std::string_view source,
 
   // Clang Sema may reject kernel launches inside __global__/__device__ before constructing
   // CUDAKernelCallExpr; map those diagnostics cleanly to ALY-C-106.
-  if (diagnostics.find("kernel launch") != std::string::npos ||
-      diagnostics.find("global function call") != std::string::npos ||
-      diagnostics.find("__global__ function") != std::string::npos ||
-      diagnostics.find("dynamic parallelism") != std::string::npos ||
-      diagnostics.find("cudaLaunchKernel") != std::string::npos) {
-    result.code = DiagnosticCode::kDynamicParallelismUnsupported;
-    return result;
+  for (const ClangErrorDiagnostic& err : errors) {
+    const std::string& msg = err.message;
+    if (msg.find("kernel launch") != std::string::npos ||
+        msg.find("global function call") != std::string::npos ||
+        msg.find("__global__ function") != std::string::npos ||
+        msg.find("dynamic parallelism") != std::string::npos ||
+        msg.find("cudaLaunchKernel") != std::string::npos) {
+      result.code = DiagnosticCode::kDynamicParallelismUnsupported;
+      return result;
+    }
+  }
+
+  // Reject Clang diagnostics that land inside an extracted __global__/__device__ definition,
+  // while ignoring macOS libc++ header noise under nvptx64 and host-only main() diagnostics.
+  for (const ClangErrorDiagnostic& err : errors) {
+    if (!err.in_main_file) {
+      continue;
+    }
+    for (const auto& [start_off, end_off] : device_ranges) {
+      if (err.offset >= start_off && err.offset <= end_off) {
+        result.code = DiagnosticCode::kMalformedKernelDeclaration;
+        return result;
+      }
+    }
   }
 
   const DiagnosticCode verify_status = mmir::VerifyModule(module);

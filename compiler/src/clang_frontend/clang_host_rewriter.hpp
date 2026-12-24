@@ -22,7 +22,8 @@ namespace muda::compiler::clang_frontend {
  */
 [[nodiscard]] HostRewriteResult RewriteHostCudaToCppWithClang(
     std::string_view cuda_source, std::span<const TranslatedKernel> kernels,
-    std::span<const std::uint8_t> metallib_bytes, std::string_view msl_source = {});
+    std::span<const std::uint8_t> metallib_bytes, std::string_view msl_source = {},
+    const TranslationOptions& options = {});
 
 }  // namespace muda::compiler::clang_frontend
 

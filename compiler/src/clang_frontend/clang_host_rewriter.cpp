@@ -192,26 +192,36 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
     const bool is_device = decl->hasAttr<clang::CUDADeviceAttr>();
     const bool is_host = decl->hasAttr<clang::CUDAHostAttr>();
 
-    if (is_global && decl->isThisDeclarationADefinition()) {
-      const std::string name = decl->getNameAsString();
-      const TranslatedKernel* kernel = FindKernelByName(kernels_, name);
-      if (kernel != nullptr) {
-        ReplaceRange(decl->getSourceRange(), GenerateKernelStubAndLauncher(*kernel));
+    if (is_global) {
+      if (decl->isThisDeclarationADefinition()) {
+        const std::string name = decl->getNameAsString();
+        const TranslatedKernel* kernel = FindKernelByName(kernels_, name);
+        if (kernel != nullptr) {
+          ReplaceRange(decl->getSourceRange(), GenerateKernelStubAndLauncher(*kernel));
+        } else {
+          ReplaceRange(decl->getSourceRange(), "");
+        }
       } else {
-        ReplaceRange(decl->getSourceRange(), "");
+        RemoveDeclWithTrailingSemicolon(decl->getSourceRange());
       }
       return true;
     }
 
-    if (is_device && !is_host && decl->isThisDeclarationADefinition()) {
-      ReplaceRange(decl->getSourceRange(), "");
+    if (is_device && !is_host) {
+      if (decl->isThisDeclarationADefinition()) {
+        ReplaceRange(decl->getSourceRange(), "");
+      } else {
+        RemoveDeclWithTrailingSemicolon(decl->getSourceRange());
+      }
       return true;
     }
 
-    if (is_device && is_host) {
+    if (is_device) {
       if (const auto* attr = decl->getAttr<clang::CUDADeviceAttr>()) {
         RemoveAttrRange(attr->getRange());
       }
+    }
+    if (is_host) {
       if (const auto* attr = decl->getAttr<clang::CUDAHostAttr>()) {
         RemoveAttrRange(attr->getRange());
       }
@@ -295,6 +305,22 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
     rewriter_.RemoveText(clang::CharSourceRange::getCharRange(begin, end));
   }
 
+  void RemoveDeclWithTrailingSemicolon(clang::SourceRange range) {
+    const clang::SourceLocation begin = sm_.getExpansionLoc(range.getBegin());
+    clang::SourceLocation end =
+        clang::Lexer::getLocForEndOfToken(sm_.getExpansionLoc(range.getEnd()), 0, sm_, lang_opts_);
+    if (!begin.isValid() || !end.isValid()) {
+      return;
+    }
+    if (const auto next_tok = clang::Lexer::findNextToken(
+            sm_.getExpansionLoc(range.getEnd()), sm_, lang_opts_)) {
+      if (next_tok->is(clang::tok::semi)) {
+        end = clang::Lexer::getLocForEndOfToken(next_tok->getLocation(), 0, sm_, lang_opts_);
+      }
+    }
+    rewriter_.RemoveText(clang::CharSourceRange::getCharRange(begin, end));
+  }
+
   const clang::SourceManager& sm_;
   const clang::LangOptions& lang_opts_;
   clang::Rewriter& rewriter_;
@@ -352,19 +378,26 @@ class HostRewriterAction : public clang::ASTFrontendAction {
 HostRewriteResult RewriteHostCudaToCppWithClang(std::string_view cuda_source,
                                                 std::span<const TranslatedKernel> kernels,
                                                 std::span<const std::uint8_t> metallib_bytes,
-                                                std::string_view msl_source) {
+                                                std::string_view msl_source,
+                                                const TranslationOptions& options) {
   if (kernels.empty()) {
     return {DiagnosticCode::kMissingGlobalKernel, {}};
   }
 
   std::string body_rewritten;
   DiagnosticCode error = DiagnosticCode::kOk;
-  std::string diagnostics;
+  std::vector<ClangErrorDiagnostic> errors;
   auto action = std::make_unique<HostRewriterAction>(kernels, &body_rewritten, &error);
-  (void)RunClangFrontendAction(cuda_source, /*device_only=*/false, std::move(action), &diagnostics);
+  (void)RunClangFrontendAction(cuda_source, /*device_only=*/false, std::move(action), &errors,
+                               options);
 
   if (error != DiagnosticCode::kOk) {
     return {error, {}};
+  }
+  for (const ClangErrorDiagnostic& err : errors) {
+    if (err.in_main_file) {
+      return {DiagnosticCode::kHostCompilationFailed, {}};
+    }
   }
 
   std::string full_cpp;
