@@ -59,6 +59,31 @@ bool TestCacheKeySensitivity() {
     return false;
   }
 
+  // FP64 policy change
+  auto with_fast48 = base;
+  with_fast48.fp64_policy = muda::compiler::Fp64Policy::kFast48;
+  auto with_ieee64 = base;
+  with_ieee64.fp64_policy = muda::compiler::Fp64Policy::kIeee64;
+  const std::string key_fast48 = muda::compiler::ArtifactCache::ComputeKey(with_fast48);
+  const std::string key_ieee64 = muda::compiler::ArtifactCache::ComputeKey(with_ieee64);
+  if (!Expect(key_base != key_fast48 && key_fast48 != key_ieee64,
+              "FP64 policy must alter cache key")) {
+    return false;
+  }
+
+  // Invalid / traversal cache keys must be rejected
+  const muda::compiler::ArtifactCache cache(std::filesystem::temp_directory_path() /
+                                            "muda_invalid_key_test");
+  const std::vector<std::uint8_t> valid_bytes = {'M', 'T', 'L', 'B', 1, 2, 3, 4};
+  const std::filesystem::path dummy_dst =
+      std::filesystem::temp_directory_path() / "muda_invalid_key_dst.metallib";
+  if (!Expect(!cache.Store("../escape", valid_bytes) && !cache.Store("not-hex!", valid_bytes) &&
+                  !cache.Store("", valid_bytes) && !cache.Lookup("../escape").has_value() &&
+                  !cache.CopyCachedMetallibTo("../escape", dummy_dst),
+              "Invalid non-hex cache keys must be rejected")) {
+    return false;
+  }
+
   return true;
 }
 

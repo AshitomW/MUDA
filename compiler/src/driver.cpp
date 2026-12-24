@@ -64,13 +64,18 @@ void RemoveFile(const std::filesystem::path& path) noexcept {
 
 class ScopedIntermediateCleaner {
  public:
-  ScopedIntermediateCleaner(std::vector<std::filesystem::path> paths, IntermediatePolicy policy)
-      : paths_(std::move(paths)), policy_(policy) {}
+  ScopedIntermediateCleaner(std::vector<std::filesystem::path> paths,
+                            std::filesystem::path temp_dir, IntermediatePolicy policy)
+      : paths_(std::move(paths)), temp_dir_(std::move(temp_dir)), policy_(policy) {}
 
   ~ScopedIntermediateCleaner() {
     if (policy_ == IntermediatePolicy::kRemove) {
       for (const std::filesystem::path& path : paths_) {
         RemoveFile(path);
+      }
+      if (!temp_dir_.empty()) {
+        std::error_code error;
+        std::filesystem::remove_all(temp_dir_, error);
       }
     }
   }
@@ -80,8 +85,17 @@ class ScopedIntermediateCleaner {
 
  private:
   std::vector<std::filesystem::path> paths_;
+  std::filesystem::path temp_dir_;
   IntermediatePolicy policy_;
 };
+
+std::filesystem::path CreatePrivateTempDir() {
+  std::string tmpl = (std::filesystem::temp_directory_path() / "muda_build_XXXXXX").string();
+  if (mkdtemp(tmpl.data()) != nullptr) {
+    return std::filesystem::path(tmpl);
+  }
+  return {};
+}
 
 std::filesystem::path ResolveBaseDirectory(const std::filesystem::path& output,
                                            IntermediatePolicy policy) {
@@ -209,6 +223,7 @@ std::string_view SelectMslSource(const TranslationResult& translation) noexcept 
 }
 
 struct IntermediateArtifacts {
+  std::filesystem::path temp_dir;
   std::filesystem::path metal_path;
   std::filesystem::path air_path;
   std::filesystem::path metallib_path;
@@ -217,9 +232,16 @@ struct IntermediateArtifacts {
 
 IntermediateArtifacts MakeIntermediateArtifacts(const std::filesystem::path& output,
                                                 OutputKind output_kind, IntermediatePolicy policy) {
-  const std::filesystem::path base_dir = ResolveBaseDirectory(output, policy);
-  const std::string stem = MakeIntermediateStem(output, policy);
   IntermediateArtifacts artifacts;
+  std::filesystem::path base_dir;
+  if (policy == IntermediatePolicy::kRemove) {
+    artifacts.temp_dir = CreatePrivateTempDir();
+    base_dir = !artifacts.temp_dir.empty() ? artifacts.temp_dir
+                                           : std::filesystem::temp_directory_path();
+  } else {
+    base_dir = ResolveBaseDirectory(output, policy);
+  }
+  const std::string stem = MakeIntermediateStem(output, policy);
   artifacts.metal_path = base_dir / (stem + ".metal");
   artifacts.air_path = base_dir / (stem + ".air");
   artifacts.metallib_path =
@@ -236,7 +258,7 @@ ScopedIntermediateCleaner MakeIntermediateCleaner(const IntermediateArtifacts& a
     temp_files.push_back(artifacts.metallib_path);
     temp_files.push_back(artifacts.host_cpp_path);
   }
-  return {std::move(temp_files), policy};
+  return {std::move(temp_files), artifacts.temp_dir, policy};
 }
 
 bool IsCacheEnabled(const CompileOptions& options) noexcept {

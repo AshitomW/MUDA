@@ -12,11 +12,11 @@
 #include <array>
 
 #include "runtime_context.hpp"
+#include "stream_types.hpp"
 
 namespace muda::libraries {
 namespace {
 
-constexpr std::size_t kMaxBatchDispatches = 256;
 constexpr std::size_t kMaxInlineArgs = 32;
 constexpr std::size_t kPipelineMruSize = 8;
 
@@ -323,7 +323,7 @@ cudaError_t LibraryExecutor::EncodeCommandBuffer(
       streams.SetDefaultActiveDispatchesAtomic(active_disp);
     }
 
-    if (active_disp >= kMaxBatchDispatches) {
+    if (active_disp >= runtime::cudart::kMaxBatchDispatches) {
       if (stream_state != nullptr) {
         streams.FlushStreamLocked(stream_state.get());
       } else {

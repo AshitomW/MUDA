@@ -54,8 +54,9 @@ target_include_directories(
 target_compile_features(muda_runtime PUBLIC cxx_std_20)
 target_link_libraries(
   muda_runtime
-  PRIVATE
+  PUBLIC
     muda_compiler
+  PRIVATE
     muda_warnings
     "-framework Foundation"
     "-framework Metal"

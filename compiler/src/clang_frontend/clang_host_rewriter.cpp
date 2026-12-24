@@ -174,11 +174,13 @@ const TranslatedKernel* FindKernelByName(std::span<const TranslatedKernel> kerne
 class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisitor> {
  public:
   HostRewriterVisitor(clang::ASTContext& ctx, clang::Rewriter& rewriter,
-                      std::span<const TranslatedKernel> kernels)
+                      std::span<const TranslatedKernel> kernels,
+                      std::vector<std::pair<unsigned, unsigned>>* out_excluded_ranges)
       : sm_(ctx.getSourceManager()),
         lang_opts_(ctx.getLangOpts()),
         rewriter_(rewriter),
-        kernels_(kernels) {}
+        kernels_(kernels),
+        excluded_ranges_(out_excluded_ranges) {}
 
   bool TraverseFunctionDecl(clang::FunctionDecl* decl) {
     if (decl == nullptr || !sm_.isInMainFile(sm_.getExpansionLoc(decl->getLocation()))) {
@@ -193,6 +195,7 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
     const bool is_host = decl->hasAttr<clang::CUDAHostAttr>();
 
     if (is_global) {
+      RecordExcludedRange(decl->getSourceRange());
       if (decl->isThisDeclarationADefinition()) {
         const std::string name = decl->getNameAsString();
         const TranslatedKernel* kernel = FindKernelByName(kernels_, name);
@@ -208,6 +211,7 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
     }
 
     if (is_device && !is_host) {
+      RecordExcludedRange(decl->getSourceRange());
       if (decl->isThisDeclarationADefinition()) {
         ReplaceRange(decl->getSourceRange(), "");
       } else {
@@ -321,19 +325,39 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
     rewriter_.RemoveText(clang::CharSourceRange::getCharRange(begin, end));
   }
 
+  void RecordExcludedRange(clang::SourceRange range) {
+    if (excluded_ranges_ == nullptr) {
+      return;
+    }
+    const clang::SourceLocation begin = sm_.getExpansionLoc(range.getBegin());
+    const clang::SourceLocation end =
+        clang::Lexer::getLocForEndOfToken(sm_.getExpansionLoc(range.getEnd()), 0, sm_, lang_opts_);
+    if (!begin.isValid() || !end.isValid() || !sm_.isInMainFile(begin) || !sm_.isInMainFile(end)) {
+      return;
+    }
+    const unsigned start_off = sm_.getFileOffset(begin);
+    const unsigned end_off = sm_.getFileOffset(end);
+    if (end_off >= start_off) {
+      excluded_ranges_->emplace_back(start_off, end_off);
+    }
+  }
+
   const clang::SourceManager& sm_;
   const clang::LangOptions& lang_opts_;
   clang::Rewriter& rewriter_;
   std::span<const TranslatedKernel> kernels_;
+  std::vector<std::pair<unsigned, unsigned>>* excluded_ranges_;
   DiagnosticCode error_ = DiagnosticCode::kOk;
 };
 
 class HostRewriterConsumer : public clang::ASTConsumer {
  public:
   HostRewriterConsumer(clang::ASTContext& ctx, std::span<const TranslatedKernel> kernels,
-                       std::string* out_body, DiagnosticCode* out_error)
+                       std::string* out_body,
+                       std::vector<std::pair<unsigned, unsigned>>* out_excluded_ranges,
+                       DiagnosticCode* out_error)
       : rewriter_(ctx.getSourceManager(), ctx.getLangOpts()),
-        visitor_(ctx, rewriter_, kernels),
+        visitor_(ctx, rewriter_, kernels, out_excluded_ranges),
         out_body_(out_body),
         out_error_(out_error) {}
 
@@ -358,18 +382,23 @@ class HostRewriterConsumer : public clang::ASTConsumer {
 class HostRewriterAction : public clang::ASTFrontendAction {
  public:
   HostRewriterAction(std::span<const TranslatedKernel> kernels, std::string* out_body,
+                     std::vector<std::pair<unsigned, unsigned>>* out_excluded_ranges,
                      DiagnosticCode* out_error)
-      : kernels_(kernels), out_body_(out_body), out_error_(out_error) {}
+      : kernels_(kernels),
+        out_body_(out_body),
+        excluded_ranges_(out_excluded_ranges),
+        out_error_(out_error) {}
 
   std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance& compiler,
                                                         llvm::StringRef) override {
     return std::make_unique<HostRewriterConsumer>(compiler.getASTContext(), kernels_, out_body_,
-                                                  out_error_);
+                                                  excluded_ranges_, out_error_);
   }
 
  private:
   std::span<const TranslatedKernel> kernels_;
   std::string* out_body_;
+  std::vector<std::pair<unsigned, unsigned>>* excluded_ranges_;
   DiagnosticCode* out_error_;
 };
 
@@ -386,8 +415,10 @@ HostRewriteResult RewriteHostCudaToCppWithClang(std::string_view cuda_source,
 
   std::string body_rewritten;
   DiagnosticCode error = DiagnosticCode::kOk;
+  std::vector<std::pair<unsigned, unsigned>> excluded_ranges;
   std::vector<ClangErrorDiagnostic> errors;
-  auto action = std::make_unique<HostRewriterAction>(kernels, &body_rewritten, &error);
+  auto action =
+      std::make_unique<HostRewriterAction>(kernels, &body_rewritten, &excluded_ranges, &error);
   (void)RunClangFrontendAction(cuda_source, /*device_only=*/false, std::move(action), &errors,
                                options);
 
@@ -395,7 +426,20 @@ HostRewriteResult RewriteHostCudaToCppWithClang(std::string_view cuda_source,
     return {error, {}};
   }
   for (const ClangErrorDiagnostic& err : errors) {
-    if (err.in_main_file) {
+    if (!err.in_main_file) {
+      continue;
+    }
+    if (err.message.find("cudaConfigureCall") != std::string::npos) {
+      continue;
+    }
+    bool in_excluded = false;
+    for (const auto& [start_off, end_off] : excluded_ranges) {
+      if (err.offset >= start_off && err.offset <= end_off) {
+        in_excluded = true;
+        break;
+      }
+    }
+    if (!in_excluded) {
       return {DiagnosticCode::kHostCompilationFailed, {}};
     }
   }

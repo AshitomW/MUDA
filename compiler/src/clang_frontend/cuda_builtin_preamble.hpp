@@ -162,6 +162,9 @@ __device__ float fmodf(float x, float y);
 __device__ int printf(const char* format, ...);
 #else
 // Host-mode CUDA kernel launch configuration hooks required by Clang Sema for <<<...>>>
+extern "C" int cudaConfigureCall(dim3 gridDim, dim3 blockDim,
+                                 size_t sharedMem = 0,
+                                 cudaStream_t stream = nullptr);
 extern "C" int __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim,
                                            size_t sharedMem = 0,
                                            cudaStream_t stream = nullptr);

@@ -654,18 +654,21 @@ cudaError_t StreamManager::EncodeMetal4ComputeDispatchLocked(
     }
 
     const bool pipeline_changed = (m4->active_pipeline != nil && m4->active_pipeline != pipeline);
+    (void)pipeline_changed;
     if (m4->active_pipeline != pipeline) {
       [enc setComputePipelineState:pipeline];
       m4->active_pipeline = pipeline;
     }
 
     if (m4->active_dispatches > 0 && m4->encoder_state.dirty_count > 0) {
+      // Metal 4 compute encoders dispatch concurrently by default, so any reused buffer
+      // (even same pipeline/slot/offset) must be fenced with a dispatch barrier.
       bool needs_barrier = false;
       for (std::size_t idx = 0; idx < args.size(); ++idx) {
         const ComputeDispatchArg& arg = args[idx];
         if (arg.is_buffer) {
           const void* buf_ptr = (__bridge const void*)arg.buffer;
-          if (m4->encoder_state.HasHazard(buf_ptr, arg.offset, idx, pipeline_changed)) {
+          if (m4->encoder_state.HasHazard(buf_ptr, arg.offset, idx, /*pipeline_changed=*/true)) {
             needs_barrier = true;
             break;
           }

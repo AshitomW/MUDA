@@ -911,6 +911,172 @@ bool TestCuda13CompatAPIs() {
   return true;
 }
 
+void FillAddStub() {}
+
+bool TestMetal4OrderingAndChurn() {
+  static constexpr const char kFillAddMsl[] = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void fill_add_k(device int* out [[buffer(0)]],
+                       constant int& delta [[buffer(1)]],
+                       constant int& n [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]]) {
+  if (static_cast<int>(gid) < n) {
+    out[gid] += delta;
+  }
+}
+)MSL";
+
+  const mudaKernelParamDesc params[3] = {
+      {mudaKernelParamBuffer, sizeof(void*)},
+      {mudaKernelParamBytes, sizeof(int)},
+      {mudaKernelParamBytes, sizeof(int)},
+  };
+  const auto host_fn = reinterpret_cast<const void*>(&FillAddStub);
+  if (!Expect(mudaRegisterKernelFromSource(host_fn, kFillAddMsl, std::strlen(kFillAddMsl),
+                                           "fill_add_k", params, 3) == cudaSuccess,
+              "mudaRegisterKernelFromSource(fill_add_k) should succeed")) {
+    return false;
+  }
+
+  cudaStream_t s1 = nullptr;
+  cudaStream_t s2 = nullptr;
+  cudaEvent_t ev = nullptr;
+  cudaEvent_t ev_after_flush = nullptr;
+  if (!Expect(cudaStreamCreate(&s1) == cudaSuccess && cudaStreamCreate(&s2) == cudaSuccess &&
+                  cudaEventCreate(&ev) == cudaSuccess &&
+                  cudaEventCreate(&ev_after_flush) == cudaSuccess,
+              "stream/event creation for M4 ordering test should succeed")) {
+    return false;
+  }
+
+  constexpr std::size_t kCount = 256;
+  constexpr std::size_t kBytes = kCount * sizeof(int);
+  int* d_a = nullptr;
+  int* d_b = nullptr;
+  if (!Expect(cudaMalloc(reinterpret_cast<void**>(&d_a), kBytes) == cudaSuccess &&
+                  cudaMalloc(reinterpret_cast<void**>(&d_b), kBytes) == cudaSuccess,
+              "cudaMalloc for M4 ordering test should succeed")) {
+    return false;
+  }
+
+  // Invalid stream handle for cudaMallocAsync
+  void* bad_ptr = nullptr;
+  const auto invalid_stream = reinterpret_cast<cudaStream_t>(static_cast<std::uintptr_t>(0x1));
+  if (!Expect(cudaMallocAsync(&bad_ptr, 64, invalid_stream) == cudaErrorInvalidResourceHandle,
+              "cudaMallocAsync with invalid stream handle must fail")) {
+    return false;
+  }
+  (void)cudaGetLastError();
+
+  // 1. kernel -> cudaMemcpyAsync D2D (M3) -> kernel (M4)
+  if (!Expect(cudaMemsetAsync(d_a, 0, kBytes, s1) == cudaSuccess, "memset d_a")) {
+    return false;
+  }
+  int delta1 = 10;
+  int n = static_cast<int>(kCount);
+  void* args_a[3] = {&d_a, &delta1, &n};
+  if (!Expect(cudaLaunchKernel(host_fn, dim3(1), dim3(256), args_a, 0, s1) == cudaSuccess,
+              "launch kernel 1 on s1")) {
+    return false;
+  }
+  if (!Expect(cudaMemcpyAsync(d_b, d_a, kBytes, cudaMemcpyDeviceToDevice, s1) == cudaSuccess,
+              "D2D memcpy between M4 kernels on s1")) {
+    return false;
+  }
+  int delta2 = 5;
+  void* args_b[3] = {&d_b, &delta2, &n};
+  if (!Expect(cudaLaunchKernel(host_fn, dim3(1), dim3(256), args_b, 0, s1) == cudaSuccess,
+              "launch kernel 2 on s1")) {
+    return false;
+  }
+  if (!Expect(cudaEventRecord(ev, s1) == cudaSuccess, "cudaEventRecord(ev, s1)")) {
+    return false;
+  }
+
+  // 2. Cross-stream cudaStreamWaitEvent (s2 waits on s1's event, then adds 7)
+  if (!Expect(cudaStreamWaitEvent(s2, ev, cudaEventWaitDefault) == cudaSuccess,
+              "cudaStreamWaitEvent(s2, ev)")) {
+    return false;
+  }
+  int delta3 = 7;
+  void* args_b2[3] = {&d_b, &delta3, &n};
+  if (!Expect(cudaLaunchKernel(host_fn, dim3(1), dim3(256), args_b2, 0, s2) == cudaSuccess,
+              "launch dependent kernel on s2")) {
+    return false;
+  }
+
+  std::vector<int> host_b(kCount, -1);
+  if (!Expect(cudaMemcpyAsync(host_b.data(), d_b, kBytes, cudaMemcpyDeviceToHost, s2) ==
+                      cudaSuccess &&
+                  cudaStreamSynchronize(s2) == cudaSuccess,
+              "sync s2 after cross-stream dependency")) {
+    return false;
+  }
+  for (std::size_t i = 0; i < kCount; ++i) {
+    if (!Expect(host_b[i] == 22, "expected 0 + 10 (copy) + 5 + 7 == 22")) {
+      return false;
+    }
+  }
+
+  // 3. Record event after >256 dispatches (forces Metal 4 auto-flush)
+  if (!Expect(cudaMemsetAsync(d_a, 0, kBytes, s1) == cudaSuccess &&
+                  cudaStreamSynchronize(s1) == cudaSuccess,
+              "reset d_a")) {
+    return false;
+  }
+  int one = 1;
+  void* args_inc[3] = {&d_a, &one, &n};
+  constexpr int kDispatches = 270;
+  for (int i = 0; i < kDispatches; ++i) {
+    if (!Expect(cudaLaunchKernel(host_fn, dim3(1), dim3(256), args_inc, 0, s1) == cudaSuccess,
+                "auto-flush dispatch")) {
+      return false;
+    }
+  }
+  if (!Expect(cudaEventRecord(ev_after_flush, s1) == cudaSuccess &&
+                  cudaEventSynchronize(ev_after_flush) == cudaSuccess,
+              "event record/sync after >256 dispatches")) {
+    return false;
+  }
+  std::vector<int> host_a(kCount, -1);
+  if (!Expect(cudaMemcpy(host_a.data(), d_a, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+              "read back d_a after >256 dispatches")) {
+    return false;
+  }
+  if (!Expect(host_a[0] == kDispatches, "expected 270 increments after auto-flush")) {
+    return false;
+  }
+  float elapsed_ms = -1.0f;
+  if (!Expect(cudaEventElapsedTime(&elapsed_ms, ev, ev_after_flush) == cudaSuccess &&
+                  elapsed_ms >= 0.0f,
+              "elapsed time after auto-flush must be non-negative")) {
+    return false;
+  }
+
+  // 4. Large-buffer alloc/free churn (bypasses pool, exercises MTLResidencySet unregister)
+  constexpr std::size_t kLargeBytes = 64ULL * 1024ULL * 1024ULL;
+  for (int iter = 0; iter < 8; ++iter) {
+    void* big = nullptr;
+    if (!Expect(cudaMalloc(&big, kLargeBytes) == cudaSuccess && big != nullptr,
+                "large buffer cudaMalloc")) {
+      return false;
+    }
+    if (!Expect(cudaFree(big) == cudaSuccess, "large buffer cudaFree")) {
+      return false;
+    }
+  }
+
+  (void)cudaFree(d_a);
+  (void)cudaFree(d_b);
+  (void)cudaEventDestroy(ev);
+  (void)cudaEventDestroy(ev_after_flush);
+  (void)cudaStreamDestroy(s1);
+  (void)cudaStreamDestroy(s2);
+  (void)cudaDeviceReset();
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -949,6 +1115,10 @@ int main() {
   }
 
   if (!TestCuda13CompatAPIs()) {
+    return 1;
+  }
+
+  if (!TestMetal4OrderingAndChurn()) {
     return 1;
   }
 

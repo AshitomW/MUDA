@@ -7,7 +7,7 @@ target_link_libraries(device_test PRIVATE muda::runtime muda_warnings)
 add_test(NAME device_test COMMAND device_test)
 
 add_executable(cuda_runtime_test cuda_runtime_test.cpp)
-target_link_libraries(cuda_runtime_test PRIVATE muda::compiler muda::runtime muda_warnings)
+target_link_libraries(cuda_runtime_test PRIVATE muda::runtime muda_warnings)
 target_compile_definitions(cuda_runtime_test PRIVATE MUDA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_test(NAME cuda_runtime_test COMMAND cuda_runtime_test)
 
@@ -17,32 +17,32 @@ target_compile_definitions(translator_test PRIVATE MUDA_SOURCE_DIR="${PROJECT_SO
 add_test(NAME translator_test COMMAND translator_test)
 
 add_executable(compiler_test compiler_test.cpp)
-target_link_libraries(compiler_test PRIVATE muda::compiler muda::runtime muda_warnings)
+target_link_libraries(compiler_test PRIVATE muda::runtime muda_warnings)
 target_compile_definitions(compiler_test PRIVATE MUDA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_test(NAME compiler_test COMMAND compiler_test)
 
 add_executable(vector_add_test vector_add_test.cpp)
-target_link_libraries(vector_add_test PRIVATE muda::compiler muda::runtime muda_warnings)
+target_link_libraries(vector_add_test PRIVATE muda::runtime muda_warnings)
 target_compile_definitions(vector_add_test PRIVATE MUDA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_test(NAME vector_add_test COMMAND vector_add_test)
 
 add_executable(corpus_test corpus_test.cpp)
-target_link_libraries(corpus_test PRIVATE muda::compiler muda::runtime muda_warnings)
+target_link_libraries(corpus_test PRIVATE muda::runtime muda_warnings)
 target_compile_definitions(corpus_test PRIVATE MUDA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_test(NAME corpus_test COMMAND corpus_test)
 
 add_executable(warp_intrinsics_test warp_intrinsics_test.cpp)
-target_link_libraries(warp_intrinsics_test PRIVATE muda::compiler muda::runtime muda_warnings)
+target_link_libraries(warp_intrinsics_test PRIVATE muda::runtime muda_warnings)
 target_compile_definitions(warp_intrinsics_test PRIVATE MUDA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_test(NAME warp_intrinsics_test COMMAND warp_intrinsics_test)
 
 add_executable(atomics_test atomics_test.cpp)
-target_link_libraries(atomics_test PRIVATE muda::compiler muda::runtime muda_warnings)
+target_link_libraries(atomics_test PRIVATE muda::runtime muda_warnings)
 target_compile_definitions(atomics_test PRIVATE MUDA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_test(NAME atomics_test COMMAND atomics_test)
 
 add_executable(half_vector_test half_vector_test.cpp)
-target_link_libraries(half_vector_test PRIVATE muda::compiler muda::runtime muda_warnings)
+target_link_libraries(half_vector_test PRIVATE muda::runtime muda_warnings)
 target_compile_definitions(half_vector_test PRIVATE MUDA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_test(NAME half_vector_test COMMAND half_vector_test)
 
@@ -51,7 +51,7 @@ target_link_libraries(buffer_pool_test PRIVATE muda::runtime muda_warnings)
 add_test(NAME buffer_pool_test COMMAND buffer_pool_test)
 
 add_executable(compiler_cache_test compiler_cache_test.cpp)
-target_link_libraries(compiler_cache_test PRIVATE muda::compiler muda::runtime muda_warnings)
+target_link_libraries(compiler_cache_test PRIVATE muda::runtime muda_warnings)
 add_test(NAME compiler_cache_test COMMAND compiler_cache_test)
 
 add_executable(ptx_lexer_test ptx/ptx_lexer_test.cpp)
@@ -63,7 +63,7 @@ target_link_libraries(ptx_parser_test PRIVATE muda::compiler muda_warnings)
 add_test(NAME ptx_parser_test COMMAND ptx_parser_test)
 
 add_executable(ptx_to_mmir_test ptx/ptx_to_mmir_test.cpp)
-target_link_libraries(ptx_to_mmir_test PRIVATE muda::compiler muda::runtime muda_warnings)
+target_link_libraries(ptx_to_mmir_test PRIVATE muda::runtime muda_warnings)
 add_test(NAME ptx_to_mmir_test COMMAND ptx_to_mmir_test)
 
 add_executable(driver_api_test driver_api_test.cpp)
@@ -123,17 +123,17 @@ target_include_directories(
 add_test(NAME header_hygiene_test COMMAND header_hygiene_test)
 
 add_executable(cubin_test cubin_test.cpp)
-target_link_libraries(cubin_test PRIVATE muda::compiler cuda muda_warnings)
+target_link_libraries(cubin_test PRIVATE muda::runtime muda_warnings)
 add_test(NAME cubin_test COMMAND cubin_test)
 
 set_tests_properties(compiler_test compiler_cache_test vector_add_test corpus_test warp_intrinsics_test atomics_test half_vector_test PROPERTIES SKIP_RETURN_CODE 77)
 
 add_test(NAME mudac_version COMMAND mudac --version)
-add_test(NAME nvcc_version COMMAND nvcc --version)
+add_test(NAME nvcc_version COMMAND "${CMAKE_BINARY_DIR}/tools/nvcc" --version)
 add_test(NAME muda_version COMMAND muda version)
 
 add_executable(muda_cli_test muda_cli_test.cpp)
-target_link_libraries(muda_cli_test PRIVATE muda::compiler muda::runtime muda_warnings)
+target_link_libraries(muda_cli_test PRIVATE muda::runtime muda_warnings)
 target_compile_definitions(muda_cli_test PRIVATE MUDA_CLI_BINARY_PATH="$<TARGET_FILE:muda>")
 add_dependencies(muda_cli_test muda mudac cuda)
 add_test(NAME muda_cli_test COMMAND muda_cli_test)

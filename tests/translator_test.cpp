@@ -4,6 +4,8 @@
  */
 
 #include "muda/compiler/translator.hpp"
+#include "muda/compiler/host_rewriter.hpp"
+#include "test_utils.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -274,6 +276,146 @@ __global__ void alias_macro_kernel(const Scalar* in, Scalar* out, int n) {
       legacy_tr.code != muda::compiler::DiagnosticCode::kLegacyCompilerDisabled) {
     std::cerr << "legacy frontend should be disabled by default (ALY-C019)\n";
     return 1;
+  }
+
+  // Test Clang -I and -D flag forwarding
+  {
+    muda::testing::ScopedTempDir inc_dir("muda_clang_inc_test");
+    if (!inc_dir.valid()) {
+      std::cerr << "failed to create temp include dir\n";
+      return 1;
+    }
+    {
+      std::ofstream hdr(inc_dir.path() / "custom_factor.h");
+      hdr << "#define CUSTOM_HDR_FACTOR 7.0f\n";
+    }
+    const char* flag_src = R"CUDA(
+#include "custom_factor.h"
+__global__ void flagged_kernel(float* out) {
+  out[threadIdx.x] = CUSTOM_HDR_FACTOR + static_cast<float>(EXTRA_ADD);
+}
+)CUDA";
+    muda::compiler::TranslationOptions flag_opts;
+    flag_opts.include_dirs.push_back(inc_dir.path().string());
+    flag_opts.defines.push_back("-DEXTRA_ADD=42");
+    const auto flag_tr = muda::compiler::TranslateCudaToMsl(flag_src, flag_opts);
+    if (!flag_tr.ok()) {
+      std::cerr << "Clang -I/-D forwarding failed [" << flag_tr.diagnostic_id()
+                << "]: " << flag_tr.error() << "\n";
+      return 1;
+    }
+  }
+
+  // Test multi-var __shared__ declaration extracts all variables
+  {
+    const char* multi_shared_src = R"CUDA(
+__global__ void multi_shared_k(float* out) {
+  __shared__ float a[32], b[32];
+  a[threadIdx.x] = 1.0f;
+  b[threadIdx.x] = 2.0f;
+  __syncthreads();
+  out[threadIdx.x] = a[threadIdx.x] + b[threadIdx.x];
+}
+)CUDA";
+    const auto ms_tr = muda::compiler::TranslateCudaToMsl(multi_shared_src);
+    if (!ms_tr.ok() || ms_tr.msl.find("threadgroup float a[32];") == std::string::npos ||
+        ms_tr.msl.find("threadgroup float b[32];") == std::string::npos) {
+      std::cerr << "multi-var __shared__ failed:\n" << ms_tr.msl << "\n";
+      return 1;
+    }
+  }
+
+  // Test macro-arg threadIdx.x rewrites cleanly; macro-body threadIdx.x is rejected safely
+  {
+    const char* macro_arg_src = R"CUDA(
+#define ADD_ONE(x) ((x) + 1)
+__global__ void macro_arg_k(int* out) {
+  out[threadIdx.x] = ADD_ONE(threadIdx.x);
+}
+)CUDA";
+    const auto ma_tr = muda::compiler::TranslateCudaToMsl(macro_arg_src);
+    if (!ma_tr.ok() ||
+        ma_tr.msl.find("ADD_ONE(thread_position_in_threadgroup.x)") == std::string::npos) {
+      std::cerr << "macro-arg threadIdx.x rewrite failed:\n" << ma_tr.msl << "\n";
+      return 1;
+    }
+
+    const char* macro_body_src = R"CUDA(
+#define MY_TID (threadIdx.x + 1)
+__global__ void macro_body_k(int* out) {
+  out[0] = MY_TID;
+}
+)CUDA";
+    const auto mb_tr = muda::compiler::TranslateCudaToMsl(macro_body_src);
+    if (mb_tr.ok() || mb_tr.code != muda::compiler::DiagnosticCode::kUnsupportedConstruct) {
+      std::cerr << "macro-body threadIdx.x should fail safely with kUnsupportedConstruct\n";
+      return 1;
+    }
+  }
+
+  // Test forward-declared __global__ removed and standalone __host__ stripped
+  {
+    const char* host_src = R"CUDA(
+__global__ void fwd_kernel(float* x);
+__host__ void host_helper(float* p) { (void)p; }
+__global__ void fwd_kernel(float* x) {
+  x[threadIdx.x] = 1.0f;
+}
+int main() {
+  float* d = nullptr;
+  fwd_kernel<<<1, 32>>>(d);
+  host_helper(d);
+  return 0;
+}
+)CUDA";
+    const auto fwd_tr = muda::compiler::TranslateCudaToMsl(host_src);
+    if (!fwd_tr.ok()) {
+      std::cerr << "forward-declared kernel translation failed\n";
+      return 1;
+    }
+    const auto host_rw =
+        muda::compiler::RewriteHostCudaToCpp(host_src, fwd_tr.kernels, {}, fwd_tr.msl);
+    if (!host_rw.ok() || host_rw.host_cpp.find("__global__") != std::string::npos ||
+        host_rw.host_cpp.find("__host__") != std::string::npos ||
+        host_rw.host_cpp.find("<<<") != std::string::npos ||
+        host_rw.host_cpp.find("__muda_launch_fwd_kernel(") == std::string::npos) {
+      std::cerr << "host rewrite failed or retained __global__/__host__:\n"
+                << host_rw.host_cpp << "\n";
+      return 1;
+    }
+  }
+
+  // Test templated __global__ kernel rejected explicitly
+  {
+    const char* tmpl_src = R"CUDA(
+template <typename T>
+__global__ void tmpl_k(T* out) { out[0] = 0; }
+int main() {
+  float* p = nullptr;
+  tmpl_k<float><<<1, 1>>>(p);
+  return 0;
+}
+)CUDA";
+    const auto tmpl_tr = muda::compiler::TranslateCudaToMsl(tmpl_src);
+    if (tmpl_tr.ok() || tmpl_tr.code != muda::compiler::DiagnosticCode::kUnsupportedConstruct) {
+      std::cerr << "templated __global__ kernel should be rejected with kUnsupportedConstruct\n";
+      return 1;
+    }
+  }
+
+  // Test kernel syntax error rejected
+  {
+    const char* bad_kernel = R"CUDA(
+__global__ void broken_k(float* out) {
+  int x = ;
+  out[0] = static_cast<float>(x);
+}
+)CUDA";
+    const auto bad_tr = muda::compiler::TranslateCudaToMsl(bad_kernel);
+    if (bad_tr.ok()) {
+      std::cerr << "syntax error inside kernel must fail translation\n";
+      return 1;
+    }
   }
 
   std::cout << "translated vector_add and verified language constructs\n";

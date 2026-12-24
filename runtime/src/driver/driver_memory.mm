@@ -8,6 +8,7 @@
 
 #include <cstring>
 #include <string.h>
+#include <vector>
 
 #include "cuda.h"
 #include "cuda_runtime.h"
@@ -404,23 +405,19 @@ CUresult cuMemcpyBatchAsync(CUdeviceptr* dsts, CUdeviceptr* srcs, size_t* sizes,
   if (dsts == nullptr || srcs == nullptr || sizes == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  auto& rt = muda::runtime::cudart::RuntimeContext::Instance();
+  std::vector<void*> dst_ptrs(count, nullptr);
+  std::vector<const void*> src_ptrs(count, nullptr);
   for (std::size_t i = 0; i < count; ++i) {
-    if (sizes[i] == 0) {
-      continue;
-    }
-    if (dsts[i] == 0 || srcs[i] == 0) {
+    if (sizes[i] != 0 && (dsts[i] == 0 || srcs[i] == 0)) {
       return CUDA_ERROR_INVALID_VALUE;
     }
-    const cudaError_t status = rt.Transfers().MemcpyAsync(
-        reinterpret_cast<void*>(static_cast<uintptr_t>(dsts[i])),
-        reinterpret_cast<const void*>(static_cast<uintptr_t>(srcs[i])), sizes[i],
-        cudaMemcpyDefault, hStream, rt.Memory(), rt.Streams(), rt.DefaultQueue());
-    if (status != cudaSuccess) {
-      return muda::runtime::driver::MapCudaError(status);
-    }
+    dst_ptrs[i] = reinterpret_cast<void*>(static_cast<uintptr_t>(dsts[i]));
+    src_ptrs[i] = reinterpret_cast<const void*>(static_cast<uintptr_t>(srcs[i]));
   }
-  return CUDA_SUCCESS;
+  auto& rt = muda::runtime::cudart::RuntimeContext::Instance();
+  return muda::runtime::driver::MapCudaError(
+      rt.Transfers().MemcpyBatchAsync(dst_ptrs.data(), src_ptrs.data(), sizes, count, hStream,
+                                      rt.Memory(), rt.Streams(), rt.DefaultQueue()));
 }
 
 CUresult cuMemsetD8(CUdeviceptr dstDevice, unsigned char uc, size_t N) {

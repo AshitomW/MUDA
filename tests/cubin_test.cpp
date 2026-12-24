@@ -597,6 +597,96 @@ bool TestEndToEndCubinDisassemblyExecution() {
   return true;
 }
 
+bool TestMalformedContainers() {
+  std::cout << "[Test 6] Testing malformed ELF64/Fatbin bounds and nested Fatbin rejection...\n";
+
+  // 1. ELF64 with overflowing e_shoff
+  {
+    std::vector<std::uint8_t> elf = CreateSyntheticCubinElf(std::vector<std::uint8_t>(16, 0), 80);
+    const std::uint64_t bad_shoff = UINT64_MAX - 16ULL;
+    std::memcpy(elf.data() + 40, &bad_shoff, 8);
+    if (!Expect(muda::compiler::cubin::ElfReader::ExtractKernels(elf).empty(),
+                "ELF64 with overflowing e_shoff must yield no kernels")) {
+      return false;
+    }
+  }
+
+  // 2. ELF64 with overflowing section offset + size
+  {
+    std::vector<std::uint8_t> elf = CreateSyntheticCubinElf(std::vector<std::uint8_t>(16, 0), 80);
+    std::uint64_t shoff = 0;
+    std::memcpy(&shoff, elf.data() + 40, 8);
+    const std::uint64_t bad_off = UINT64_MAX - 8ULL;
+    const std::uint64_t bad_sz = 64ULL;
+    const std::size_t sec3_base = static_cast<std::size_t>(shoff) + 3 * 64;
+    std::memcpy(elf.data() + sec3_base + 24, &bad_off, 8);
+    std::memcpy(elf.data() + sec3_base + 32, &bad_sz, 8);
+    if (!Expect(muda::compiler::cubin::ElfReader::ExtractKernels(elf).empty(),
+                "ELF64 with overflowing section offset+size must yield no kernels")) {
+      return false;
+    }
+  }
+
+  // 3. ELF64 with unterminated .shstrtab
+  {
+    std::vector<std::uint8_t> elf = CreateSyntheticCubinElf(std::vector<std::uint8_t>(16, 0), 80);
+    std::uint64_t shoff = 0;
+    std::uint64_t str_off = 0;
+    std::uint64_t str_sz = 0;
+    std::memcpy(&shoff, elf.data() + 40, 8);
+    const std::size_t sec1_base = static_cast<std::size_t>(shoff) + 64;
+    std::memcpy(&str_off, elf.data() + sec1_base + 24, 8);
+    std::memcpy(&str_sz, elf.data() + sec1_base + 32, 8);
+    std::memset(elf.data() + static_cast<std::size_t>(str_off), 'A', static_cast<std::size_t>(str_sz));
+    if (!Expect(muda::compiler::cubin::ElfReader::ExtractKernels(elf).empty(),
+                "ELF64 with unterminated .shstrtab must yield no kernels")) {
+      return false;
+    }
+  }
+
+  // 4. Fatbin64 with overflowing payload size
+  {
+    std::vector<std::uint8_t> fb = CreateSyntheticFatbin64(kSamplePtx, 75);
+    const std::uint64_t huge_payload = UINT64_MAX - 8ULL;
+    std::memcpy(fb.data() + 16 + 8, &huge_payload, 8);
+    if (!Expect(!muda::compiler::cubin::FatbinParser::ExtractBestPtx(fb).has_value(),
+                "Fatbin64 with overflowing payload size must return nullopt")) {
+      return false;
+    }
+  }
+
+  // 5. Nested Fatbin64 inside Fatbin64 must be rejected without recursing
+  {
+    const std::vector<std::uint8_t> inner_fb = CreateSyntheticFatbin64(kSamplePtx, 75);
+    std::vector<std::uint8_t> outer_fb;
+    const std::uint16_t hdr_size = 16;
+    const std::uint16_t entry_hdr_size = 24;
+    const std::uint64_t payload_size = inner_fb.size();
+    const std::uint64_t total_size = hdr_size + entry_hdr_size + payload_size;
+    outer_fb.resize(total_size, 0);
+    const std::uint32_t magic = muda::compiler::cubin::kFatbinMagic64;
+    const std::uint16_t version = 1;
+    const std::uint16_t entry_kind = 0x0002;  // ELF/binary payload carrying nested Fatbin
+    const std::uint32_t arch_sm = 75;
+    std::memcpy(outer_fb.data(), &magic, 4);
+    std::memcpy(outer_fb.data() + 4, &version, 2);
+    std::memcpy(outer_fb.data() + 6, &hdr_size, 2);
+    std::memcpy(outer_fb.data() + 8, &total_size, 8);
+    std::memcpy(outer_fb.data() + hdr_size, &entry_kind, 2);
+    std::memcpy(outer_fb.data() + hdr_size + 2, &entry_hdr_size, 2);
+    std::memcpy(outer_fb.data() + hdr_size + 8, &payload_size, 8);
+    std::memcpy(outer_fb.data() + hdr_size + 16, &arch_sm, 4);
+    std::memcpy(outer_fb.data() + hdr_size + entry_hdr_size, inner_fb.data(), inner_fb.size());
+    const auto translated = muda::compiler::cubin::TranslateCubinOrFatbinToMsl(outer_fb);
+    if (!Expect(!translated.ok(), "Nested Fatbin64 must be rejected")) {
+      return false;
+    }
+  }
+
+  std::cout << "  Passed malformed container and nested Fatbin rejection tests.\n";
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -606,7 +696,8 @@ int main() {
   if (!TestSassDecoderAndLifter()) return 1;
   if (!TestEndToEndFatbinExecution()) return 1;
   if (!TestEndToEndCubinDisassemblyExecution()) return 1;
+  if (!TestMalformedContainers()) return 1;
 
-  std::cout << "\nALL 5 CUBIN & FATBIN TEST SUITES PASSED SUCCESSFULLY!\n";
+  std::cout << "\nALL 6 CUBIN & FATBIN TEST SUITES PASSED SUCCESSFULLY!\n";
   return 0;
 }
