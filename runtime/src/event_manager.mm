@@ -8,7 +8,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include <chrono>
 #include <mutex>
 #include <utility>
 
@@ -24,8 +23,7 @@ namespace {
 }
 
 [[nodiscard]] double NowSeconds() noexcept {
-  using Clock = std::chrono::steady_clock;
-  return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+  return static_cast<double>([[NSProcessInfo processInfo] systemUptime]);
 }
 
 }  // namespace
@@ -46,6 +44,7 @@ cudaError_t EventManager::EventCreate(cudaEvent_t* out_event, unsigned int flags
     auto state = std::make_shared<EventState>();
     state->shared_event = shared_event;
     state->flags = flags;
+    state->metal4_done_sem = dispatch_semaphore_create(0);
     *out_event = events_.Insert<cudaEvent_t>(std::move(state));
     return cudaSuccess;
   }
@@ -86,6 +85,24 @@ cudaError_t EventManager::EventRecord(cudaEvent_t event_handle, cudaStream_t str
                                                     ? stream_state->active_command_buffer
                                                     : streams.DefaultActiveCommandBuffer();
 
+    std::uint64_t next_ticket = 0;
+    {
+      std::lock_guard<std::mutex> event_lock(event->mutex);
+      next_ticket = ++event->recorded_ticket;
+      event->recorded_command_buffer = nil;
+      event->recorded.store(true, std::memory_order_release);
+      event->completion_timestamp_seconds.store(0.0, std::memory_order_release);
+    }
+
+    const bool timing_enabled = (event->flags & cudaEventDisableTiming) == 0u;
+    std::weak_ptr<EventState> weak_event = event;
+    if (active_cmd == nil &&
+        streams.TryRecordMetal4EventLocked(stream_state.get(), event->shared_event, next_ticket,
+                                           timing_enabled ? weak_event
+                                                          : std::weak_ptr<EventState>{})) {
+      return cudaSuccess;
+    }
+
     id<MTLCommandBuffer> command_buffer = nil;
     if (active_cmd != nil) {
       streams.EndActiveEncodersLocked(stream_state.get());
@@ -104,18 +121,13 @@ cudaError_t EventManager::EventRecord(cudaEvent_t event_handle, cudaStream_t str
       }
     }
 
-    std::uint64_t next_ticket = 0;
     {
       std::lock_guard<std::mutex> event_lock(event->mutex);
-      next_ticket = ++event->recorded_ticket;
       event->recorded_command_buffer = command_buffer;
-      event->recorded.store(true, std::memory_order_release);
-      event->completion_timestamp_seconds.store(0.0, std::memory_order_release);
     }
 
     [command_buffer encodeSignalEvent:event->shared_event value:next_ticket];
-    if ((event->flags & cudaEventDisableTiming) == 0u) {
-      std::weak_ptr<EventState> weak_event = event;
+    if (timing_enabled) {
       [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         if (auto locked_event = weak_event.lock()) {
           const double gpu_end = completed.GPUEndTime;
@@ -136,12 +148,14 @@ cudaError_t EventManager::EventSynchronize(cudaEvent_t event_handle,
     return RecordError(cudaErrorInvalidResourceHandle);
   }
   id<MTLCommandBuffer> cmd = nil;
+  std::uint64_t ticket = 0;
   {
     std::lock_guard<std::mutex> event_lock(event->mutex);
     if (!event->recorded.load(std::memory_order_acquire)) {
       return cudaSuccess;
     }
     cmd = event->recorded_command_buffer;
+    ticket = event->recorded_ticket;
   }
 
   @autoreleasepool {
@@ -156,6 +170,25 @@ cudaError_t EventManager::EventSynchronize(cudaEvent_t event_handle,
       std::lock_guard<std::mutex> event_lock(event->mutex);
       if (event->recorded_command_buffer == cmd) {
         event->recorded_command_buffer = nil;
+      }
+    } else if (event->metal4_pending.load(std::memory_order_acquire) &&
+               event->metal4_done_sem != nil) {
+      while (event->metal4_pending.load(std::memory_order_acquire)) {
+        dispatch_semaphore_wait(event->metal4_done_sem, DISPATCH_TIME_FOREVER);
+      }
+      if ((event->flags & cudaEventDisableTiming) == 0u &&
+          event->completion_timestamp_seconds.load(std::memory_order_acquire) <= 0.0) {
+        event->completion_timestamp_seconds.store(NowSeconds(), std::memory_order_release);
+      }
+    } else if (event->shared_event != nil && ticket > 0) {
+      while (event->shared_event.signaledValue < ticket) {
+        if ([event->shared_event waitUntilSignaledValue:ticket timeoutMS:10000]) {
+          break;
+        }
+      }
+      if ((event->flags & cudaEventDisableTiming) == 0u &&
+          event->completion_timestamp_seconds.load(std::memory_order_acquire) <= 0.0) {
+        event->completion_timestamp_seconds.store(NowSeconds(), std::memory_order_release);
       }
     }
   }

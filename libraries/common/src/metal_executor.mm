@@ -162,6 +162,11 @@ id<MTLComputePipelineState> LibraryExecutor::GetOrLoadPipeline(
                                                               error:&err];
         if (src_contents != nil) {
           MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+          if (@available(macOS 26.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+          } else if (@available(macOS 15.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_2;
+          }
           opts.mathMode = MTLMathModeFast;
           library = [device newLibraryWithSource:src_contents options:opts error:&err];
         }

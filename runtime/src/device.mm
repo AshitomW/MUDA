@@ -29,6 +29,13 @@ DeviceInfo MakeInfo(id<MTLDevice> device) {
       static_cast<std::uint32_t>(device.maxThreadsPerThreadgroup.width);
   info.max_threadgroup_memory_bytes = static_cast<std::uint32_t>(device.maxThreadgroupMemoryLength);
   info.unified_memory = static_cast<bool>(device.hasUnifiedMemory);
+  if (@available(macOS 15.0, *)) {
+    info.residency_set_supported =
+        [device respondsToSelector:@selector(newResidencySetWithDescriptor:error:)];
+  }
+  if (@available(macOS 26.0, *)) {
+    info.metal4_supported = [device respondsToSelector:@selector(newMTL4CommandQueue)];
+  }
   return info;
 }
 

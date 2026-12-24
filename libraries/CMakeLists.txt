@@ -10,11 +10,15 @@ function(muda_compile_metal_kernels TARGET_NAME METAL_SOURCE EXTRA_INCLUDE_DIR O
   )
 
   if(METAL_TOOLCHAIN_STATUS EQUAL 0)
+    set(MUDA_METAL_STD_FLAG "-std=metal3.2")
+    if(CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER_EQUAL "26.0")
+      set(MUDA_METAL_STD_FLAG "-std=metal4.0")
+    endif()
     add_custom_command(
       OUTPUT "${AIR_FILE}"
-      COMMAND xcrun -sdk macosx metal -std=metal3.1 -O2 -I "${EXTRA_INCLUDE_DIR}" -c "${METAL_SOURCE}" -o "${AIR_FILE}"
+      COMMAND xcrun -sdk macosx metal "${MUDA_METAL_STD_FLAG}" -O2 -I "${EXTRA_INCLUDE_DIR}" -c "${METAL_SOURCE}" -o "${AIR_FILE}"
       DEPENDS "${METAL_SOURCE}"
-      COMMENT "Compiling Metal shader ${SHADER_STEM}.metal"
+      COMMENT "Compiling Metal shader ${SHADER_STEM}.metal (${MUDA_METAL_STD_FLAG})"
       VERBATIM
     )
 

@@ -259,6 +259,11 @@ cudaError_t LaunchEngine::RegisterKernelFromSource(const void* host_func, const 
       return RecordError(cudaErrorInvalidValue);
     }
     MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 26.0, *)) {
+      options.languageVersion = MTLLanguageVersion4_0;
+    } else if (@available(macOS 15.0, *)) {
+      options.languageVersion = MTLLanguageVersion3_2;
+    }
     options.mathMode = MTLMathModeFast;
     NSError* error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:source_str options:options error:&error];

@@ -23,7 +23,15 @@ class RuntimeContext {
  public:
   static RuntimeContext& Instance() noexcept;
 
-  cudaError_t EnsureInitialized() noexcept { return devices_.EnsureInitialized(); }
+  cudaError_t EnsureInitialized() noexcept {
+    const cudaError_t err = devices_.EnsureInitialized();
+    if (err == cudaSuccess) {
+      memory_.EnsureResidencySet(devices_.Device());
+      memory_.AttachResidencySetToQueue(devices_.DefaultQueue());
+      streams_.SetMemoryManager(&memory_);
+    }
+    return err;
+  }
   [[nodiscard]] id<MTLDevice> Device() const noexcept { return devices_.Device(); }
   [[nodiscard]] id<MTLCommandQueue> DefaultQueue() const noexcept {
     return devices_.DefaultQueue();

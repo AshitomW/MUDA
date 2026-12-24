@@ -46,6 +46,9 @@ cudaError_t MemoryManager::Allocate(void** dev_ptr, std::size_t size, unsigned i
       return RecordError(cudaErrorMemoryAllocation);
     }
 
+    EnsureResidencySet(device);
+    RegisterBufferResidency(buffer);
+
     void* contents = buffer.contents;
     {
       std::unique_lock<std::shared_mutex> lock(mutex_);
@@ -271,10 +274,78 @@ std::size_t MemoryManager::TotalAllocatedBytes() const noexcept {
   return allocations_.TotalAllocatedBytes();
 }
 
+void MemoryManager::EnsureResidencySet(id<MTLDevice> device) noexcept {
+  if (device == nil) {
+    return;
+  }
+  if (@available(macOS 15.0, *)) {
+    std::lock_guard<std::mutex> lock(residency_mutex_);
+    if (residency_set_ != nil) {
+      return;
+    }
+    if (![device respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) {
+      return;
+    }
+    @autoreleasepool {
+      MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+      desc.label = @"muda.memory.residency_set";
+      desc.initialCapacity = 256;
+      NSError* error = nil;
+      id<MTLResidencySet> set = [device newResidencySetWithDescriptor:desc error:&error];
+      if (set != nil) {
+        [set requestResidency];
+        residency_set_ = set;
+      }
+    }
+  }
+}
+
+void MemoryManager::RegisterBufferResidency(id<MTLBuffer> buffer) noexcept {
+  if (buffer == nil) {
+    return;
+  }
+  if (@available(macOS 15.0, *)) {
+    std::lock_guard<std::mutex> lock(residency_mutex_);
+    if (residency_set_ != nil && ![residency_set_ containsAllocation:buffer]) {
+      [residency_set_ addAllocation:buffer];
+      [residency_set_ commit];
+    }
+  }
+}
+
+void MemoryManager::AttachResidencySetToQueue(id<MTLCommandQueue> queue) noexcept {
+  if (queue == nil) {
+    return;
+  }
+  if (@available(macOS 15.0, *)) {
+    std::lock_guard<std::mutex> lock(residency_mutex_);
+    if (residency_set_ != nil && [queue respondsToSelector:@selector(addResidencySet:)]) {
+      [queue addResidencySet:residency_set_];
+    }
+  }
+}
+
+id<MTLResidencySet> MemoryManager::ResidencySet() const noexcept {
+  if (@available(macOS 15.0, *)) {
+    std::lock_guard<std::mutex> lock(residency_mutex_);
+    return residency_set_;
+  }
+  return nil;
+}
+
 void MemoryManager::Reset() noexcept {
   std::unique_lock<std::shared_mutex> lock(mutex_);
   allocations_.Clear();
   buffer_pool_.Purge();
+  if (@available(macOS 15.0, *)) {
+    std::lock_guard<std::mutex> res_lock(residency_mutex_);
+    if (residency_set_ != nil) {
+      [residency_set_ removeAllAllocations];
+      [residency_set_ commit];
+      [residency_set_ endResidency];
+      residency_set_ = nil;
+    }
+  }
 }
 
 }  // namespace muda::runtime::cudart

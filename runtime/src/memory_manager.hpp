@@ -92,12 +92,19 @@ class MemoryManager {
   [[nodiscard]] BufferPool& GetBufferPool() noexcept { return buffer_pool_; }
   [[nodiscard]] const BufferPool& GetBufferPool() const noexcept { return buffer_pool_; }
 
+  void EnsureResidencySet(id<MTLDevice> device) noexcept;
+  void RegisterBufferResidency(id<MTLBuffer> buffer) noexcept;
+  void AttachResidencySetToQueue(id<MTLCommandQueue> queue) noexcept;
+  [[nodiscard]] id<MTLResidencySet> ResidencySet() const noexcept API_AVAILABLE(macos(15.0));
+
   void Reset() noexcept;
 
  private:
   mutable std::shared_mutex mutex_;
   AllocationTable allocations_;
   BufferPool buffer_pool_;
+  mutable std::mutex residency_mutex_;
+  id<MTLResidencySet> residency_set_ API_AVAILABLE(macos(15.0)) = nil;
 };
 
 }  // namespace muda::runtime::cudart

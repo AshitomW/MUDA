@@ -252,7 +252,10 @@ int DoctorCommand(bool json_output, bool run_smoke_test) {
                 << "      \"max_threads_per_threadgroup\": " << d.max_threads_per_threadgroup
                 << ",\n"
                 << "      \"max_threadgroup_memory_bytes\": " << d.max_threadgroup_memory_bytes
-                << "\n"
+                << ",\n"
+                << "      \"metal4_supported\": " << (d.metal4_supported ? "true" : "false") << ",\n"
+                << "      \"residency_set_supported\": "
+                << (d.residency_set_supported ? "true" : "false") << "\n"
                 << "    }" << (i + 1 < devices.size() ? "," : "") << "\n";
     }
     std::cout << "  ]\n"
@@ -269,7 +272,9 @@ int DoctorCommand(bool json_output, bool run_smoke_test) {
               << "  working set: " << device.recommended_working_set_bytes << " bytes\n"
               << "  max buffer length: " << device.max_buffer_length << " bytes\n"
               << "  max threads per threadgroup: " << device.max_threads_per_threadgroup << "\n"
-              << "  max threadgroup memory: " << device.max_threadgroup_memory_bytes << " bytes\n";
+              << "  max threadgroup memory: " << device.max_threadgroup_memory_bytes << " bytes\n"
+              << "  metal 4 support: " << (device.metal4_supported ? "yes" : "no") << "\n"
+              << "  residency sets: " << (device.residency_set_supported ? "yes" : "no") << "\n";
   }
   std::cout << "metal toolchain: " << (toolchain_available ? "available" : "missing") << " ("
             << toolchain_version << ")\n"

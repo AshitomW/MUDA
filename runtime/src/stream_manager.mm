@@ -9,14 +9,31 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
 #include <utility>
 
 #include "error_state.hpp"
+#include "memory_manager.hpp"
 
 namespace muda::runtime::cudart {
 namespace {
 
 constexpr std::size_t kMaxBatchDispatches = 256;
+constexpr std::size_t kMetal4ScalarScratchBytes = 64u * 1024u;
+
+[[nodiscard]] bool IsMetal4DisabledByEnv() noexcept {
+  static const bool disabled = []() {
+    const char* env = std::getenv("MUDA_DISABLE_METAL4");
+    if (env == nullptr || env[0] == '\0') {
+      return false;
+    }
+    const std::string_view sv(env);
+    return sv == "1" || sv == "true" || sv == "TRUE" || sv == "yes";
+  }();
+  return disabled;
+}
 
 [[nodiscard]] constexpr std::size_t AlignUp16(std::size_t value) noexcept {
   const std::size_t rem = value % 16u;
@@ -99,6 +116,9 @@ cudaError_t StreamManager::StreamCreate(cudaStream_t* out_stream, unsigned int f
     if (queue == nil) {
       return RecordError(cudaErrorInitializationError);
     }
+    if (memory_ != nullptr) {
+      memory_->AttachResidencySetToQueue(queue);
+    }
     auto state = std::make_shared<StreamState>();
     state->queue = queue;
     state->flags = flags;
@@ -122,6 +142,7 @@ cudaError_t StreamManager::StreamDestroy(cudaStream_t stream_handle) noexcept {
     {
       std::lock_guard<std::mutex> stream_lock(state->mutex);
       FlushStreamLocked(state.get());
+      WaitForMetal4Locked(&state->metal4);
       s_last = state->last_command_buffer;
     }
     WaitForQueue(state->queue, s_last, &state->pending_commands);
@@ -145,6 +166,7 @@ cudaError_t StreamManager::StreamSynchronize(cudaStream_t stream_handle,
         {
           std::lock_guard<std::mutex> def_lock(default_stream_mutex_);
           FlushDefaultStreamLocked();
+          WaitForMetal4Locked(&default_metal4_);
           def_last = default_last_command_buffer_;
         }
         WaitForQueue(default_queue, def_last, &default_pending_commands_);
@@ -162,6 +184,7 @@ cudaError_t StreamManager::StreamSynchronize(cudaStream_t stream_handle,
     {
       std::lock_guard<std::mutex> stream_lock(stream->mutex);
       FlushStreamLocked(stream.get());
+      WaitForMetal4Locked(&stream->metal4);
       s_last = stream->last_command_buffer;
     }
     WaitForQueue(stream->queue, s_last, &stream->pending_commands);
@@ -202,6 +225,7 @@ cudaError_t StreamManager::SynchronizeDevice(id<MTLCommandQueue> default_queue) 
   {
     std::lock_guard<std::mutex> def_lock(default_stream_mutex_);
     FlushDefaultStreamLocked();
+    WaitForMetal4Locked(&default_metal4_);
     default_last_cmd = default_last_command_buffer_;
   }
 
@@ -227,6 +251,7 @@ cudaError_t StreamManager::SynchronizeDevice(id<MTLCommandQueue> default_queue) 
         id<MTLCommandBuffer> s_last = nil;
         {
           std::lock_guard<std::mutex> s_lock(stream->mutex);
+          WaitForMetal4Locked(&stream->metal4);
           s_last = stream->last_command_buffer;
         }
         WaitForQueue(stream->queue, s_last, &stream->pending_commands);
@@ -332,7 +357,11 @@ void StreamManager::EndActiveEncodersLocked(StreamState* stream) noexcept {
 }
 
 void StreamManager::FlushStreamLocked(StreamState* stream) noexcept {
-  if (stream == nullptr || stream->active_command_buffer == nil) {
+  if (stream == nullptr) {
+    return;
+  }
+  FlushMetal4Locked(&stream->metal4, stream);
+  if (stream->active_command_buffer == nil) {
     return;
   }
   EndActiveEncodersLocked(stream);
@@ -342,6 +371,7 @@ void StreamManager::FlushStreamLocked(StreamState* stream) noexcept {
 }
 
 void StreamManager::FlushDefaultStreamLocked() noexcept {
+  FlushMetal4Locked(&default_metal4_, nullptr);
   if (default_active_command_buffer_ == nil) {
     return;
   }
@@ -350,6 +380,293 @@ void StreamManager::FlushDefaultStreamLocked() noexcept {
   default_active_dispatches_.store(0, std::memory_order_relaxed);
   CommitStreamCommandBufferLocked(nullptr, default_active_command_buffer_);
   default_active_command_buffer_ = nil;
+}
+
+bool StreamManager::EnsureMetal4InitializedLocked(Metal4StreamState* m4,
+                                                  id<MTLDevice> device) noexcept {
+  if (m4 == nullptr || device == nil) {
+    return false;
+  }
+  if (m4->initialized) {
+    return m4->available;
+  }
+  m4->initialized = true;
+  m4->available = false;
+
+  if (IsMetal4DisabledByEnv()) {
+    return false;
+  }
+  if (@available(macOS 26.0, *)) {
+    if (![device respondsToSelector:@selector(newMTL4CommandQueue)]) {
+      return false;
+    }
+    @autoreleasepool {
+      NSError* err = nil;
+      id<MTL4CommandQueue> q = [device newMTL4CommandQueue];
+      if (q == nil) {
+        return false;
+      }
+      if (memory_ != nullptr) {
+        id<MTLResidencySet> res_set = memory_->ResidencySet();
+        if (res_set != nil) {
+          [q addResidencySet:res_set];
+        }
+      }
+      id<MTL4CommandAllocator> alloc = [device newCommandAllocator];
+      MTL4ArgumentTableDescriptor* at_desc = [[MTL4ArgumentTableDescriptor alloc] init];
+      at_desc.maxBufferBindCount = static_cast<NSUInteger>(kMaxEncoderBufferSlots);
+      id<MTL4ArgumentTable> arg_table = [device newArgumentTableWithDescriptor:at_desc error:&err];
+      id<MTLBuffer> scratch = [device newBufferWithLength:kMetal4ScalarScratchBytes
+                                                  options:MTLResourceStorageModeShared];
+      id<MTLSharedEvent> sync_ev = [device newSharedEvent];
+      if (alloc == nil || arg_table == nil || scratch == nil || sync_ev == nil) {
+        return false;
+      }
+      if (memory_ != nullptr) {
+        memory_->RegisterBufferResidency(scratch);
+      }
+      m4->queue = q;
+      m4->allocator = alloc;
+      m4->arg_table = arg_table;
+      m4->scalar_scratch = scratch;
+      m4->scalar_offset = 0;
+      m4->sync_event = sync_ev;
+      m4->completion_sem = dispatch_semaphore_create(0);
+      m4->available = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+void StreamManager::WaitForMetal4Locked(Metal4StreamState* m4) noexcept {
+  if (m4 == nullptr || !m4->available || m4->last_committed_ticket == 0) {
+    return;
+  }
+  if (@available(macOS 26.0, *)) {
+    while (m4->completed_ticket.load(std::memory_order_acquire) < m4->last_committed_ticket) {
+      dispatch_semaphore_wait(m4->completion_sem, DISPATCH_TIME_FOREVER);
+    }
+    id<MTL4CommandAllocator> alloc = m4->allocator;
+    if (alloc != nil) {
+      [alloc reset];
+    }
+    m4->scalar_offset = 0;
+  }
+}
+
+void StreamManager::FlushMetal4Locked(Metal4StreamState* m4, StreamState* stream_state) noexcept {
+  if (m4 == nullptr || !m4->available || m4->active_command_buffer == nil) {
+    return;
+  }
+  (void)TryRecordMetal4EventLocked(stream_state, nil, 0, {});
+}
+
+bool StreamManager::TryRecordMetal4EventLocked(StreamState* stream_state, id<MTLSharedEvent> event,
+                                               std::uint64_t event_ticket,
+                                               std::weak_ptr<EventState> weak_event) noexcept {
+  Metal4StreamState* m4 = (stream_state != nullptr) ? &stream_state->metal4 : &default_metal4_;
+  if (m4 == nullptr || !m4->available || m4->active_command_buffer == nil) {
+    return false;
+  }
+  if (@available(macOS 26.0, *)) {
+    id<MTL4ComputeCommandEncoder> enc = m4->active_encoder;
+    if (enc != nil) {
+      [enc endEncoding];
+      m4->active_encoder = nil;
+      m4->active_pipeline = nil;
+      m4->encoder_state.Reset();
+    }
+    id<MTL4CommandBuffer> cb = m4->active_command_buffer;
+    [cb endCommandBuffer];
+    m4->active_command_buffer = nil;
+    m4->active_dispatches = 0;
+    if (stream_state == nullptr) {
+      default_active_dispatches_.store(0, std::memory_order_relaxed);
+    }
+
+    const std::uint64_t ticket = m4->next_ticket++;
+    m4->last_committed_ticket = ticket;
+
+    std::atomic<cudaError_t>* async_error_ptr = &async_error_;
+    std::atomic<std::uint64_t>* pending_counter =
+        (stream_state != nullptr) ? &stream_state->pending_commands : &default_pending_commands_;
+    std::atomic<std::uint64_t>* completed_ptr = &m4->completed_ticket;
+    dispatch_semaphore_t sem = m4->completion_sem;
+    pending_counter->fetch_add(1, std::memory_order_acq_rel);
+
+    dispatch_semaphore_t event_sem = nil;
+    if (auto pre_event = weak_event.lock()) {
+      pre_event->metal4_pending.store(true, std::memory_order_release);
+      event_sem = pre_event->metal4_done_sem;
+    }
+
+    MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+      if (feedback.error != nil) {
+        cudaError_t expected = cudaSuccess;
+        async_error_ptr->compare_exchange_strong(expected, cudaErrorLaunchFailure,
+                                                 std::memory_order_acq_rel);
+      }
+      if (auto locked_event = weak_event.lock()) {
+        const double gpu_end = feedback.GPUEndTime;
+        const double stamp = (gpu_end > 0.0)
+                                 ? gpu_end
+                                 : static_cast<double>([[NSProcessInfo processInfo] systemUptime]);
+        locked_event->completion_timestamp_seconds.store(stamp, std::memory_order_release);
+        locked_event->metal4_pending.store(false, std::memory_order_release);
+      }
+      if (event_sem != nil) {
+        dispatch_semaphore_signal(event_sem);
+      }
+      std::uint64_t prev = completed_ptr->load(std::memory_order_relaxed);
+      while (prev < ticket &&
+             !completed_ptr->compare_exchange_weak(prev, ticket, std::memory_order_release,
+                                                   std::memory_order_relaxed)) {
+      }
+      pending_counter->fetch_sub(1, std::memory_order_acq_rel);
+      if (sem != nil) {
+        dispatch_semaphore_signal(sem);
+      }
+    }];
+
+    id<MTL4CommandQueue> q = m4->queue;
+    id<MTL4CommandBuffer> cbs[1] = {cb};
+    [q commit:cbs count:1 options:opts];
+    if (m4->sync_event != nil) {
+      [q signalEvent:m4->sync_event value:ticket];
+    }
+    if (event != nil) {
+      [q signalEvent:event value:event_ticket];
+    }
+    return true;
+  }
+  return false;
+}
+
+cudaError_t StreamManager::EncodeMetal4ComputeDispatchLocked(
+    Metal4StreamState* m4, StreamState* stream_state, id<MTLComputePipelineState> pipeline,
+    MTLSize grid_size, MTLSize block_size, std::span<const ComputeDispatchArg> args,
+    std::size_t shared_mem_bytes, id<MTLDevice> device) noexcept {
+  if (@available(macOS 26.0, *)) {
+    // Calculate scalar bytes required and rotate/flush scratch safely if full.
+    std::size_t scalar_bytes_needed = 0;
+    for (const ComputeDispatchArg& arg : args) {
+      if (!arg.is_buffer) {
+        scalar_bytes_needed += AlignUp16(arg.size);
+      }
+    }
+    if (m4->scalar_offset + scalar_bytes_needed > kMetal4ScalarScratchBytes) {
+      FlushMetal4Locked(m4, stream_state);
+      WaitForMetal4Locked(m4);
+    }
+
+    if (m4->active_command_buffer == nil) {
+      // Ensure previous commit finished before reusing the single command allocator.
+      if (m4->last_committed_ticket > 0 &&
+          m4->completed_ticket.load(std::memory_order_acquire) < m4->last_committed_ticket) {
+        WaitForMetal4Locked(m4);
+      } else if (m4->last_committed_ticket > 0) {
+        id<MTL4CommandAllocator> alloc = m4->allocator;
+        [alloc reset];
+        m4->scalar_offset = 0;
+      }
+      id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+      if (cb == nil) {
+        return RecordError(cudaErrorLaunchFailure);
+      }
+      id<MTL4CommandAllocator> alloc = m4->allocator;
+      [cb beginCommandBufferWithAllocator:alloc];
+      m4->active_command_buffer = cb;
+      m4->active_dispatches = 0;
+    }
+
+    id<MTL4CommandBuffer> cb = m4->active_command_buffer;
+    id<MTL4ComputeCommandEncoder> enc = m4->active_encoder;
+    if (enc == nil) {
+      enc = [cb computeCommandEncoder];
+      if (enc == nil) {
+        m4->active_command_buffer = nil;
+        return RecordError(cudaErrorLaunchFailure);
+      }
+      m4->active_encoder = enc;
+      m4->active_pipeline = nil;
+      m4->encoder_state.Reset();
+    }
+
+    const bool pipeline_changed = (m4->active_pipeline != nil && m4->active_pipeline != pipeline);
+    if (m4->active_pipeline != pipeline) {
+      [enc setComputePipelineState:pipeline];
+      m4->active_pipeline = pipeline;
+    }
+
+    if (m4->active_dispatches > 0 && m4->encoder_state.dirty_count > 0) {
+      bool needs_barrier = false;
+      for (std::size_t idx = 0; idx < args.size(); ++idx) {
+        const ComputeDispatchArg& arg = args[idx];
+        if (arg.is_buffer) {
+          const void* buf_ptr = (__bridge const void*)arg.buffer;
+          if (m4->encoder_state.HasHazard(buf_ptr, arg.offset, idx, pipeline_changed)) {
+            needs_barrier = true;
+            break;
+          }
+        }
+      }
+      if (needs_barrier) {
+        [enc barrierAfterEncoderStages:MTLStageDispatch
+                   beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+        m4->encoder_state.ClearHazards();
+      }
+    }
+
+    id<MTL4ArgumentTable> arg_table = m4->arg_table;
+    std::byte* scratch_base = static_cast<std::byte*>(m4->scalar_scratch.contents);
+    const MTLGPUAddress scratch_gpu_base = m4->scalar_scratch.gpuAddress;
+
+    for (std::size_t idx = 0; idx < args.size(); ++idx) {
+      const ComputeDispatchArg& arg = args[idx];
+      if (arg.is_buffer) {
+        const void* buf_ptr = (__bridge const void*)arg.buffer;
+        if (idx < kMaxEncoderBufferSlots) {
+          BoundBufferSlot& slot = m4->encoder_state.slots[idx];
+          if (!slot.valid || slot.buffer_ptr != buf_ptr || slot.offset != arg.offset) {
+            [arg_table setAddress:(arg.buffer.gpuAddress + arg.offset) atIndex:idx];
+            slot.buffer_ptr = buf_ptr;
+            slot.offset = arg.offset;
+            slot.valid = true;
+          }
+        } else {
+          [arg_table setAddress:(arg.buffer.gpuAddress + arg.offset) atIndex:idx];
+        }
+        m4->encoder_state.MarkDirty(buf_ptr, arg.offset, idx);
+      } else {
+        const std::size_t aligned_sz = AlignUp16(arg.size);
+        std::memcpy(scratch_base + m4->scalar_offset, arg.bytes, arg.size);
+        [arg_table setAddress:(scratch_gpu_base + m4->scalar_offset) atIndex:idx];
+        m4->scalar_offset += aligned_sz;
+        if (idx < kMaxEncoderBufferSlots) {
+          m4->encoder_state.slots[idx].valid = false;
+        }
+      }
+    }
+
+    [enc setArgumentTable:arg_table];
+    if (shared_mem_bytes > 0) {
+      [enc setThreadgroupMemoryLength:AlignUp16(shared_mem_bytes) atIndex:0];
+    }
+    [enc dispatchThreadgroups:grid_size threadsPerThreadgroup:block_size];
+    m4->active_dispatches++;
+    if (stream_state == nullptr) {
+      default_active_dispatches_.store(m4->active_dispatches, std::memory_order_relaxed);
+    }
+
+    if (m4->active_dispatches >= kMaxBatchDispatches) {
+      FlushMetal4Locked(m4, stream_state);
+    }
+    return cudaSuccess;
+  }
+  return RecordError(cudaErrorNotSupported);
 }
 
 cudaError_t StreamManager::EncodeComputeDispatch(
@@ -376,6 +693,19 @@ cudaError_t StreamManager::EncodeComputeDispatch(
       (stream_state != nullptr) ? stream_state->active_dispatches : default_active_dispatches_count_;
   EncoderHazardState& enc_state =
       (stream_state != nullptr) ? stream_state->encoder_state : default_encoder_state_;
+
+  Metal4StreamState& m4 = (stream_state != nullptr) ? stream_state->metal4 : default_metal4_;
+  if (active_cmd == nil && active_blit == nil &&
+      EnsureMetal4InitializedLocked(&m4, target_queue.device)) {
+    return EncodeMetal4ComputeDispatchLocked(&m4, stream_state, pipeline, grid_size, block_size,
+                                             args, shared_mem_bytes, target_queue.device);
+  }
+
+  // If Metal 4 had queued dispatches prior to switching to Metal 3 (MPS/blit), synchronize ordering.
+  if (m4.active_command_buffer != nil) {
+    FlushMetal4Locked(&m4, stream_state);
+    WaitForMetal4Locked(&m4);
+  }
 
   if (active_blit != nil) {
     [active_blit endEncoding];
@@ -498,11 +828,14 @@ void StreamManager::Reset() noexcept {
   {
     std::lock_guard<std::mutex> def_lock(default_stream_mutex_);
     FlushDefaultStreamLocked();
+    WaitForMetal4Locked(&default_metal4_);
+    default_metal4_.Reset();
   }
   for (const std::shared_ptr<StreamState>& stream : old_streams) {
     if (stream != nullptr) {
       std::lock_guard<std::mutex> stream_lock(stream->mutex);
       FlushStreamLocked(stream.get());
+      WaitForMetal4Locked(&stream->metal4);
     }
   }
   for (const std::shared_ptr<StreamState>& stream : old_streams) {

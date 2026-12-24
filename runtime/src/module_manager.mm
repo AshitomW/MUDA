@@ -204,11 +204,22 @@ CUresult CompileAndRegisterModule(const muda::compiler::TranslationResult& tr, C
     }
 
     MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 26.0, *)) {
+      options.languageVersion = MTLLanguageVersion4_0;
+    } else if (@available(macOS 15.0, *)) {
+      options.languageVersion = MTLLanguageVersion3_2;
+    }
+    if (@available(macOS 15.0, *)) {
+      options.mathMode = (trans_opts.fp64_policy == muda::compiler::Fp64Policy::kOff)
+                             ? MTLMathModeFast
+                             : MTLMathModeSafe;
+    } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    options.fastMathEnabled =
-        (trans_opts.fp64_policy == muda::compiler::Fp64Policy::kOff) ? YES : NO;
+      options.fastMathEnabled =
+          (trans_opts.fp64_policy == muda::compiler::Fp64Policy::kOff) ? YES : NO;
 #pragma clang diagnostic pop
+    }
 
     NSError* error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:msl_ns options:options error:&error];
