@@ -34,6 +34,8 @@ struct DeviceInfo {
   std::uint32_t max_threads_per_threadgroup = 0;
   std::uint32_t max_threadgroup_memory_bytes = 0;
   bool unified_memory = true;
+  bool metal4_supported = false;
+  bool residency_set_supported = false;
 };
 
 struct DeviceStorage;

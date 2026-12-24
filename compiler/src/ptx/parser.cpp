@@ -466,6 +466,68 @@ ParseResult Parser::ParseProgram() {
   std::int64_t address_sign = 1;
 
   while (true) {
+    // Gracefully handle PTX 8.7 / 9.x directives & telemetry hints.
+    if (lookahead.kind == TokenKind::kDirectiveBlocksAreClusters) {
+      result.success = false;
+      result.error_message =
+          "PTX .blocksareclusters (cluster launch semantics) is not supported";
+      result.error_location = lookahead.location;
+      return result;
+    }
+    if (lookahead.kind == TokenKind::kDirectiveAbiPreserve) {
+      lookahead = lexer_.NextToken();
+      if (lookahead.kind == TokenKind::kIntegerLiteral) {
+        lookahead = lexer_.NextToken();
+      }
+      continue;
+    }
+    if (lookahead.kind == TokenKind::kDirectivePragma) {
+      do {
+        lookahead = lexer_.NextToken();
+      } while (lookahead.kind != TokenKind::kSemicolon &&
+               lookahead.kind != TokenKind::kEndOfFile);
+      if (lookahead.kind == TokenKind::kSemicolon) {
+        lookahead = lexer_.NextToken();
+      }
+      continue;
+    }
+    if (lookahead.kind == TokenKind::kDirectiveMetadataSection) {
+      lookahead = lexer_.NextToken();
+      if (lookahead.kind == TokenKind::kLeftBrace) {
+        int depth = 1;
+        while (depth > 0 && lookahead.kind != TokenKind::kEndOfFile) {
+          lookahead = lexer_.NextToken();
+          if (lookahead.kind == TokenKind::kLeftBrace) {
+            ++depth;
+          } else if (lookahead.kind == TokenKind::kRightBrace) {
+            --depth;
+          }
+        }
+        if (lookahead.kind == TokenKind::kRightBrace) {
+          lookahead = lexer_.NextToken();
+        }
+      } else {
+        while (lookahead.kind != TokenKind::kSemicolon &&
+               lookahead.kind != TokenKind::kEndOfFile) {
+          lookahead = lexer_.NextToken();
+        }
+        if (lookahead.kind == TokenKind::kSemicolon) {
+          lookahead = lexer_.NextToken();
+        }
+      }
+      continue;
+    }
+    if (lookahead.kind == TokenKind::kIdentifier && lookahead.text == "trace") {
+      do {
+        lookahead = lexer_.NextToken();
+      } while (lookahead.kind != TokenKind::kSemicolon &&
+               lookahead.kind != TokenKind::kEndOfFile);
+      if (lookahead.kind == TokenKind::kSemicolon) {
+        lookahead = lexer_.NextToken();
+      }
+      continue;
+    }
+
     const StateId current_state = state_stack_.back();
     const Action action = QueryAction(current_state, lookahead);
 
@@ -554,8 +616,6 @@ ParseResult Parser::ParseProgram() {
       // Track operands
       if ((current_state == 60 || current_state == 61) && !lookahead.text.starts_with(".") &&
           !IsType(lookahead.kind) && !IsDirective(lookahead.kind) &&
-          !lookahead.text.starts_with(".") && !IsType(lookahead.kind) &&
-          !IsDirective(lookahead.kind) &&
           (lookahead.kind == TokenKind::kRegister || IsSpecialRegister(lookahead.kind) ||
            lookahead.kind == TokenKind::kIdentifier ||
            lookahead.kind == TokenKind::kIntegerLiteral ||
@@ -567,14 +627,16 @@ ParseResult Parser::ParseProgram() {
         } else if (lookahead.kind == TokenKind::kIntegerLiteral) {
           std::int64_t val = 0;
           if (lookahead.text.starts_with("0x") || lookahead.text.starts_with("0X")) {
-            val = std::strtoll(lookahead.text.data(), nullptr, 16);
+            const std::string_view hex = lookahead.text.substr(2);
+            (void)std::from_chars(hex.data(), hex.data() + hex.size(), val, 16);
           } else {
             (void)std::from_chars(lookahead.text.data(),
                                   lookahead.text.data() + lookahead.text.size(), val);
           }
           current_inst.operands.push_back(Operand::MakeImmediateInt(val));
         } else if (lookahead.kind == TokenKind::kFloatLiteral) {
-          const double val = std::strtod(lookahead.text.data(), nullptr);
+          const std::string tmp(lookahead.text);
+          const double val = std::strtod(tmp.c_str(), nullptr);
           current_inst.operands.push_back(Operand::MakeImmediateFloat(val));
         } else if (lookahead.kind == TokenKind::kIdentifier) {
           current_inst.operands.push_back(Operand::MakeLabel(lookahead.text));
@@ -627,6 +689,9 @@ ParseResult Parser::ParseProgram() {
           }
         }
 
+        if (state_stack_.empty()) {
+          state_stack_.push_back(0);
+        }
         const StateId goto_state = QueryGoto(state_stack_.back(), TokenKind::kUnknown);
         state_stack_.push_back(goto_state);
       }

@@ -9,21 +9,10 @@
 #import <Metal/Metal.h>
 
 #include "muda/libraries/metal_executor.hpp"
+#include "runtime_context.hpp"
 
 namespace muda::libraries::fft {
 namespace {
-
-struct CachedWorkspacePair {
-  id<MTLBuffer> workspace_a = nil;
-  id<MTLBuffer> workspace_b = nil;
-  std::size_t work_size_bytes = 0;
-};
-
-[[nodiscard]] LruPlanCache<FftPlanConfig, CachedWorkspacePair, FftPlanConfigHash>&
-GetFftPlanCache() noexcept {
-  static LruPlanCache<FftPlanConfig, CachedWorkspacePair, FftPlanConfigHash> cache(128);
-  return cache;
-}
 
 [[nodiscard]] constexpr bool IsSupportedFftType(cufftType type) noexcept {
   return type == CUFFT_C2C || type == CUFFT_R2C || type == CUFFT_C2R;
@@ -107,30 +96,39 @@ GetFftPlanCache() noexcept {
   const std::size_t buf_bytes = total_complex_elems * sizeof(cufftComplex);
 
   @autoreleasepool {
-    CachedWorkspacePair ws_pair;
-    auto& cache = GetFftPlanCache();
-    if (auto cached = cache.Lookup(cfg); cached.has_value()) {
-      ws_pair = *cached;
-    } else {
-      ws_pair.workspace_a = [device newBufferWithLength:buf_bytes
-                                                options:MTLResourceStorageModeShared];
-      ws_pair.workspace_b = [device newBufferWithLength:buf_bytes
-                                                options:MTLResourceStorageModeShared];
-      if (ws_pair.workspace_a == nil || ws_pair.workspace_b == nil) {
-        return CUFFT_ALLOC_FAILED;
-      }
-      ws_pair.work_size_bytes = buf_bytes * 2u;
-      cache.Insert(cfg, ws_pair);
+    // Allocate per-plan workspaces so concurrent same-size FFT plans never alias scratch buffers.
+    id<MTLBuffer> ws_a = [device newBufferWithLength:buf_bytes
+                                             options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ws_b = [device newBufferWithLength:buf_bytes
+                                             options:MTLResourceStorageModeShared];
+    if (ws_a == nil || ws_b == nil) {
+      return CUFFT_ALLOC_FAILED;
     }
+    auto& mem = muda::runtime::cudart::RuntimeContext::Instance().Memory();
+    mem.RegisterBufferResidency(ws_a);
+    mem.RegisterBufferResidency(ws_b);
+    const std::size_t work_bytes = buf_bytes * 2u;
 
-    std::lock_guard<std::mutex> lock(state->mutex);
-    state->configured = true;
-    state->config = cfg;
-    state->work_size_bytes = ws_pair.work_size_bytes;
-    state->workspace_a = ws_pair.workspace_a;
-    state->workspace_b = ws_pair.workspace_b;
-    if (out_work_size != nullptr) {
-      *out_work_size = ws_pair.work_size_bytes;
+    id<MTLBuffer> old_a = nil;
+    id<MTLBuffer> old_b = nil;
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      old_a = state->workspace_a;
+      old_b = state->workspace_b;
+      state->configured = true;
+      state->config = cfg;
+      state->work_size_bytes = work_bytes;
+      state->workspace_a = ws_a;
+      state->workspace_b = ws_b;
+      if (out_work_size != nullptr) {
+        *out_work_size = work_bytes;
+      }
+    }
+    if (old_a != nil) {
+      mem.UnregisterBufferResidency(old_a);
+    }
+    if (old_b != nil) {
+      mem.UnregisterBufferResidency(old_b);
     }
     return CUFFT_SUCCESS;
   }
@@ -311,6 +309,15 @@ cufftResult cufftDestroy(cufftHandle plan) {
   auto removed = GetCufftHandleTable().Remove(plan);
   if (removed == nullptr) {
     return CUFFT_INVALID_PLAN;
+  }
+  auto& mem = muda::runtime::cudart::RuntimeContext::Instance().Memory();
+  if (removed->workspace_a != nil) {
+    mem.UnregisterBufferResidency(removed->workspace_a);
+    removed->workspace_a = nil;
+  }
+  if (removed->workspace_b != nil) {
+    mem.UnregisterBufferResidency(removed->workspace_b);
+    removed->workspace_b = nil;
   }
   return CUFFT_SUCCESS;
 }

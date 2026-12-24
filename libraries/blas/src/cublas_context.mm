@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "muda/libraries/metal_executor.hpp"
+#include "runtime_context.hpp"
 
 namespace muda::libraries::blas {
 namespace {
@@ -174,6 +175,8 @@ cublasStatus_t cublasCreate_v2(cublasHandle_t* handle) {
     if (ctx->scratch_buffer == nil) {
       return CUBLAS_STATUS_ALLOC_FAILED;
     }
+    muda::runtime::cudart::RuntimeContext::Instance().Memory().RegisterBufferResidency(
+        ctx->scratch_buffer);
     *handle = GetCublasHandleTable().Insert<cublasHandle_t>(std::move(ctx));
     return CUBLAS_STATUS_SUCCESS;
   }
@@ -183,6 +186,11 @@ cublasStatus_t cublasDestroy_v2(cublasHandle_t handle) {
   auto removed = GetCublasHandleTable().Remove(handle);
   if (removed == nullptr) {
     return CUBLAS_STATUS_NOT_INITIALIZED;
+  }
+  if (removed->scratch_buffer != nil) {
+    muda::runtime::cudart::RuntimeContext::Instance().Memory().UnregisterBufferResidency(
+        removed->scratch_buffer);
+    removed->scratch_buffer = nil;
   }
   return CUBLAS_STATUS_SUCCESS;
 }

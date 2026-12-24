@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -32,6 +33,13 @@ def cuda_home() -> Path:
     )
 
 
+def _prepend_unique_path(env_key: str, directory: str) -> None:
+    existing = [p for p in os.environ.get(env_key, "").split(os.pathsep) if p]
+    if directory in existing:
+        existing.remove(directory)
+    os.environ[env_key] = os.pathsep.join([directory, *existing])
+
+
 def configure_environment() -> Dict[str, str]:
     """Configure process environment variables (CUDA_HOME, PATH, DYLD_LIBRARY_PATH) for MUDA."""
     home = cuda_home()
@@ -40,8 +48,8 @@ def configure_environment() -> Dict[str, str]:
 
     os.environ["CUDA_HOME"] = str(home)
     os.environ["CUDA_PATH"] = str(home)
-    os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
-    os.environ["DYLD_LIBRARY_PATH"] = f"{lib_dir}:{os.environ.get('DYLD_LIBRARY_PATH', '')}"
+    _prepend_unique_path("PATH", bin_dir)
+    _prepend_unique_path("DYLD_LIBRARY_PATH", lib_dir)
 
     return {
         "CUDA_HOME": str(home),
@@ -172,6 +180,9 @@ def compile_cuda_extension(
     Compile a CUDA `.cu` source file or inline CUDA C++ source string into a macOS `.dylib`
     using MUDA's `nvcc`/`mudac` compiler driver and load it for use with PyTorch tensors.
     """
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        raise ValueError(f"Invalid CUDA extension name: {name!r}")
+
     configure_environment()
     home = cuda_home()
     runtime = MudaRuntimeBindings(home)
@@ -179,24 +190,54 @@ def compile_cuda_extension(
     if not nvcc_bin.exists():
         nvcc_bin = home / "bin" / "mudac"
 
+    is_source_file = isinstance(cu_source, Path) or (
+        isinstance(cu_source, str) and "\n" not in cu_source and Path(cu_source).exists()
+    )
+    if is_source_file:
+        src_path: Optional[Path] = Path(cu_source).resolve()
+        src_bytes = src_path.read_bytes()
+    else:
+        src_path = None
+        src_bytes = str(cu_source).encode("utf-8")
+
+    hasher = hashlib.sha256()
+    hasher.update(src_bytes)
+    if extra_cflags:
+        hasher.update(b"\0")
+        for flag in extra_cflags:
+            hasher.update(str(flag).encode("utf-8"))
+            hasher.update(b"\0")
+    digest = hasher.hexdigest()[:16]
+
     if build_dir is None:
-        digest = hashlib.sha256(str(cu_source).encode("utf-8")).hexdigest()[:12]
-        out_dir = Path(tempfile.gettempdir()) / f"muda_torch_ext_{name}_{digest}"
+        cache_root = Path(tempfile.gettempdir()) / f"muda_torch_ext_{os.getuid()}"
+        cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(cache_root, 0o700)
+        out_dir = cache_root / f"{name}_{digest}"
     else:
         out_dir = Path(build_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    if isinstance(cu_source, Path) or (
-        isinstance(cu_source, str) and "\n" not in cu_source and Path(cu_source).exists()
-    ):
-        src_path = Path(cu_source).resolve()
-    else:
+    if src_path is None:
         src_path = out_dir / f"{name}.cu"
-        src_path.write_text(str(cu_source), encoding="utf-8")
+        if not src_path.exists():
+            tmp_src_fd, tmp_src_name = tempfile.mkstemp(prefix=f"{name}_", suffix=".cu", dir=out_dir)
+            try:
+                with os.fdopen(tmp_src_fd, "wb") as tmp_src_f:
+                    tmp_src_f.write(src_bytes)
+                os.replace(tmp_src_name, src_path)
+            except BaseException:
+                if os.path.exists(tmp_src_name):
+                    os.unlink(tmp_src_name)
+                raise
 
     dylib_path = out_dir / f"lib{name}.dylib"
-    if dylib_path.exists() and not extra_cflags:
+    if dylib_path.exists():
         return MudaCudaExtension(name=name, dylib_path=dylib_path, runtime=runtime)
+
+    tmp_dylib_fd, tmp_dylib_name = tempfile.mkstemp(prefix=f"lib{name}_", suffix=".dylib", dir=out_dir)
+    os.close(tmp_dylib_fd)
+    tmp_dylib_path = Path(tmp_dylib_name)
 
     cmd: List[str] = [
         str(nvcc_bin),
@@ -206,18 +247,20 @@ def compile_cuda_extension(
         f"-I{home / 'include'}",
         str(src_path),
         "-o",
-        str(dylib_path),
+        str(tmp_dylib_path),
     ]
     if extra_cflags:
         cmd.extend(extra_cflags)
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
+        tmp_dylib_path.unlink(missing_ok=True)
         raise RuntimeError(
             f"MUDA nvcc failed to compile CUDA extension '{name}' (exit {proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
 
+    os.replace(tmp_dylib_path, dylib_path)
     return MudaCudaExtension(name=name, dylib_path=dylib_path, runtime=runtime)
 
 
@@ -254,6 +297,8 @@ def muda_cublas_matmul(a_tensor, b_tensor):
     b_contig = b_tensor.detach().to(dtype=torch.float32, device="cpu").contiguous()
     m, k = a_contig.shape
     _, n = b_contig.shape
+    if m == 0 or k == 0 or n == 0:
+        return torch.zeros((m, n), dtype=torch.float32, device=a_tensor.device)
     c_contig = torch.empty((m, n), dtype=torch.float32, device="cpu")
 
     rt, handle = _get_default_runtime_and_cublas_handle()
@@ -261,10 +306,13 @@ def muda_cublas_matmul(a_tensor, b_tensor):
     bytes_b = b_contig.numel() * 4
     bytes_c = c_contig.numel() * 4
 
-    d_a = rt.malloc(bytes_a)
-    d_b = rt.malloc(bytes_b)
-    d_c = rt.malloc(bytes_c)
+    d_a = ctypes.c_void_p()
+    d_b = ctypes.c_void_p()
+    d_c = ctypes.c_void_p()
     try:
+        d_a = rt.malloc(bytes_a)
+        d_b = rt.malloc(bytes_b)
+        d_c = rt.malloc(bytes_c)
         rt.copy_to_device(d_a, a_contig.data_ptr(), bytes_a)
         rt.copy_to_device(d_b, b_contig.data_ptr(), bytes_b)
 

@@ -24,6 +24,8 @@ struct CacheKeyInput {
   MetalStandard metal_standard = MetalStandard::kMetal32;
   OptimizationLevel optimization = OptimizationLevel::kO3;
   std::string_view dependencies_hash;
+  std::string_view frontend_id = "clang-20";
+  Fp64Policy fp64_policy = Fp64Policy::kOff;
 };
 
 struct CacheStats {

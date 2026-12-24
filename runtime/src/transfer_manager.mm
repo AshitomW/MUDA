@@ -17,8 +17,6 @@
 namespace muda::runtime::cudart {
 namespace {
 
-constexpr std::size_t kMaxBatchDispatches = 256;
-
 [[nodiscard]] bool IsEndpointRangeValid(const LightweightEndpoint& ep, DeviceAddress addr,
                                         std::size_t count) noexcept {
   if (!ep.found || addr.value < ep.base_address.value) {
@@ -97,6 +95,8 @@ cudaError_t WithBatchedBlitEncoder(id<MTLCommandQueue> queue, StreamState* strea
                                                            : streams->DefaultActiveDispatches();
       EncoderHazardState& enc_state =
           (stream_state != nullptr) ? stream_state->encoder_state : streams->DefaultEncoderState();
+
+      streams->EnsureMetal4OrderedBeforeMetal3Locked(stream_state);
 
       if (active_enc != nil) {
         [active_enc endEncoding];
@@ -248,6 +248,34 @@ cudaError_t TransferManager::MemcpyAsync(void* dst, const void* src, std::size_t
   return cudaSuccess;
 }
 
+cudaError_t TransferManager::MemcpyBatchAsync(void* const* dsts, const void* const* srcs,
+                                             const std::size_t* sizes, std::size_t count,
+                                             cudaStream_t stream_handle,
+                                             const MemoryManager& memory, StreamManager& streams,
+                                             id<MTLCommandQueue> default_queue) noexcept {
+  if (count == 0) {
+    return cudaSuccess;
+  }
+  if (dsts == nullptr || srcs == nullptr || sizes == nullptr) {
+    return RecordError(cudaErrorInvalidValue);
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    if (sizes[i] == 0) {
+      continue;
+    }
+    if (dsts[i] == nullptr || srcs[i] == nullptr) {
+      return RecordError(cudaErrorInvalidValue);
+    }
+    const cudaError_t status =
+        MemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault, stream_handle, memory, streams,
+                    default_queue);
+    if (status != cudaSuccess) {
+      return status;
+    }
+  }
+  return cudaSuccess;
+}
+
 cudaError_t TransferManager::Memcpy2D(void* dst, std::size_t dpitch, const void* src,
                                       std::size_t spitch, std::size_t width, std::size_t height,
                                       cudaMemcpyKind kind, const MemoryManager& memory,
@@ -276,8 +304,16 @@ cudaError_t TransferManager::Memcpy2DAsync(void* dst, std::size_t dpitch, const 
     return RecordError(cudaErrorInvalidMemcpyDirection);
   }
 
-  const std::size_t dst_span = dpitch * (height - 1) + width;
-  const std::size_t src_span = spitch * (height - 1) + width;
+  std::size_t dst_pitch_span = 0;
+  std::size_t dst_span = 0;
+  std::size_t src_pitch_span = 0;
+  std::size_t src_span = 0;
+  if (__builtin_mul_overflow(dpitch, height - 1, &dst_pitch_span) ||
+      __builtin_add_overflow(dst_pitch_span, width, &dst_span) ||
+      __builtin_mul_overflow(spitch, height - 1, &src_pitch_span) ||
+      __builtin_add_overflow(src_pitch_span, width, &src_span)) {
+    return RecordError(cudaErrorInvalidValue);
+  }
   const DeviceAddress dst_addr = DeviceAddress::FromPointer(dst);
   const DeviceAddress src_addr = DeviceAddress::FromPointer(src);
   LightweightEndpoint dst_ep;
@@ -377,7 +413,7 @@ cudaError_t TransferManager::MemsetAsync(void* dev_ptr, int value, std::size_t c
   }
 
   const DeviceAddress addr = DeviceAddress::FromPointer(dev_ptr);
-  __unsafe_unretained id<MTLBuffer> buf = nil;
+  id<MTLBuffer> buf = nil;
   std::size_t offset = 0;
   std::size_t alloc_size = 0;
   if (!memory.ResolveEndpointFast(addr, &buf, &offset, &alloc_size) || count > (alloc_size - offset)) {
@@ -406,7 +442,12 @@ cudaError_t TransferManager::Memset2D(void* dev_ptr, std::size_t pitch, int valu
   if (width == 0 || height == 0) {
     return cudaSuccess;
   }
-  const std::size_t total_span = pitch * (height - 1) + width;
+  std::size_t pitch_span = 0;
+  std::size_t total_span = 0;
+  if (__builtin_mul_overflow(pitch, height - 1, &pitch_span) ||
+      __builtin_add_overflow(pitch_span, width, &total_span)) {
+    return RecordError(cudaErrorInvalidValue);
+  }
   const DeviceAddress addr = DeviceAddress::FromPointer(dev_ptr);
   if (!memory.ValidateRange(addr, total_span)) {
     return RecordError(cudaErrorInvalidValue);

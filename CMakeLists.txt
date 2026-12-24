@@ -8,7 +8,7 @@ project(
   MUDA
   VERSION 0.1.0
   DESCRIPTION "CUDA-to-Metal compatibility layer for Apple Silicon"
-  LANGUAGES CXX
+  LANGUAGES C CXX
 )
 
 if(NOT APPLE)
@@ -29,6 +29,8 @@ option(MUDA_BUILD_TESTS "Build MUDA tests" ON)
 option(MUDA_BUILD_SAMPLES "Expose MUDA sample sources" ON)
 option(MUDA_BUILD_BENCHMARKS "Build MUDA benchmarks" ON)
 option(MUDA_SANITIZE "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(MUDA_USE_CLANG_FRONTEND "Use Clang LibTooling CUDA-C++ frontend" ON)
+option(MUDA_ENABLE_LEGACY_COMPILER "Enable deprecated manual CUDA-C++ scanner/rewriter" OFF)
 
 add_library(muda_warnings INTERFACE)
 target_compile_options(
@@ -97,7 +99,7 @@ add_custom_target(
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${PROJECT_SOURCE_DIR}/libraries/rand/include" "${MUDA_CUDA_HOME_DIR}/include"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${MUDA_GENERATED_DIR}" "${MUDA_CUDA_HOME_DIR}/include"
   COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:mudac>" "${MUDA_CUDA_HOME_DIR}/bin/mudac"
-  COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:nvcc>" "${MUDA_CUDA_HOME_DIR}/bin/nvcc"
+  COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:mudac>" "${MUDA_CUDA_HOME_DIR}/bin/nvcc"
   COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:muda>" "${MUDA_CUDA_HOME_DIR}/bin/muda"
   COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:cuda>" "${MUDA_CUDA_HOME_DIR}/lib/libcuda.dylib"
   COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:cudart>" "${MUDA_CUDA_HOME_DIR}/lib/libcudart.dylib"
@@ -115,7 +117,7 @@ add_custom_target(
   COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:cusparse>" "${MUDA_CUDA_HOME_DIR}/lib64/libcusparse.dylib"
   COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:nvrtc>" "${MUDA_CUDA_HOME_DIR}/lib64/libnvrtc.dylib"
   COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:curand>" "${MUDA_CUDA_HOME_DIR}/lib64/libcurand.dylib"
-  DEPENDS mudac nvcc muda cuda cudart cublas cufft cudnn cusparse nvrtc curand
+  DEPENDS mudac nvcc_symlink muda cuda cudart cublas cufft cudnn cusparse nvrtc curand
   COMMENT "Populating build-tree CUDA_HOME layout at ${MUDA_CUDA_HOME_DIR}"
   VERBATIM
 )

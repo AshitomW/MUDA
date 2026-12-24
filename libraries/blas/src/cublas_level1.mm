@@ -24,9 +24,11 @@ template <typename T>
     return CUBLAS_STATUS_INVALID_VALUE;
   }
   cublasPointerMode_t mode = CUBLAS_POINTER_MODE_HOST;
+  cudaStream_t stream = nullptr;
   {
     std::lock_guard<std::mutex> lock(ctx->mutex);
     mode = ctx->pointer_mode;
+    stream = ctx->stream;
   }
   if (mode == CUBLAS_POINTER_MODE_HOST) {
     *result_ptr = value;
@@ -37,6 +39,7 @@ template <typename T>
   if (!exec.ResolveDeviceBuffer(result_ptr, sizeof(T), &dev_out)) {
     return CUBLAS_STATUS_INVALID_VALUE;
   }
+  (void)exec.SynchronizeStream(stream);
   auto* dst = static_cast<std::uint8_t*>([dev_out.buffer contents]);
   if (dst == nullptr) {
     return CUBLAS_STATUS_MAPPING_ERROR;

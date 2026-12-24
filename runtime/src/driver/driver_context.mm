@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <vector>
 
 #include "cuda.h"
 #include "cuda_runtime.h"
@@ -19,6 +20,7 @@
 namespace muda::runtime::driver {
 
 thread_local CUcontext g_current_ctx = nullptr;
+thread_local std::vector<CUcontext> g_context_stack;
 std::atomic<int> g_primary_ctx_refcount{0};
 CUctx_st g_primary_ctx{0, 0, nil, nil};
 
@@ -326,9 +328,10 @@ CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
   if (dev != 0) {
     return CUDA_ERROR_INVALID_DEVICE;
   }
-  int count = muda::runtime::driver::g_primary_ctx_refcount.load(std::memory_order_relaxed);
-  if (count > 0) {
-    muda::runtime::driver::g_primary_ctx_refcount.fetch_sub(1, std::memory_order_relaxed);
+  auto& refcount = muda::runtime::driver::g_primary_ctx_refcount;
+  int count = refcount.load(std::memory_order_relaxed);
+  while (count > 0 && !refcount.compare_exchange_weak(count, count - 1, std::memory_order_acq_rel,
+                                                      std::memory_order_relaxed)) {
   }
   return CUDA_SUCCESS;
 }
@@ -400,6 +403,7 @@ CUresult cuCtxDestroy(CUcontext ctx) {
 CUresult cuCtxDestroy_v2(CUcontext ctx) { return cuCtxDestroy(ctx); }
 
 CUresult cuCtxPushCurrent(CUcontext ctx) {
+  muda::runtime::driver::g_context_stack.push_back(ctx);
   muda::runtime::driver::g_current_ctx = ctx;
   return CUDA_SUCCESS;
 }
@@ -407,10 +411,18 @@ CUresult cuCtxPushCurrent(CUcontext ctx) {
 CUresult cuCtxPushCurrent_v2(CUcontext ctx) { return cuCtxPushCurrent(ctx); }
 
 CUresult cuCtxPopCurrent(CUcontext* pctx) {
-  if (pctx != nullptr) {
-    *pctx = muda::runtime::driver::g_current_ctx;
+  auto& stack = muda::runtime::driver::g_context_stack;
+  CUcontext popped = muda::runtime::driver::g_current_ctx;
+  if (!stack.empty()) {
+    popped = stack.back();
+    stack.pop_back();
+    muda::runtime::driver::g_current_ctx = stack.empty() ? nullptr : stack.back();
+  } else {
+    muda::runtime::driver::g_current_ctx = nullptr;
   }
-  muda::runtime::driver::g_current_ctx = nullptr;
+  if (pctx != nullptr) {
+    *pctx = popped;
+  }
   return CUDA_SUCCESS;
 }
 
@@ -463,7 +475,7 @@ CUresult cuCtxGetApiVersion([[maybe_unused]] CUcontext ctx, unsigned int* versio
   if (version == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  *version = 12000;
+  *version = 13010;
   return CUDA_SUCCESS;
 }
 

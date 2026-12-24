@@ -42,8 +42,10 @@ struct ParsedParameter {
   KernelParameter parameter;
 };
 
+[[deprecated("Replaced by Clang LibTooling frontend; enable with -DMUDA_ENABLE_LEGACY_COMPILER=ON")]]
 [[nodiscard]] ParsedParameter ParseParameter(std::string_view text, std::size_t index,
                                              Fp64Policy fp64_policy = Fp64Policy::kOff);
+[[deprecated("Replaced by Clang LibTooling frontend; enable with -DMUDA_ENABLE_LEGACY_COMPILER=ON")]]
 [[nodiscard]] DiagnosticCode ParseParameterList(std::string_view parameter_list,
                                                 std::vector<KernelParameter>* out_params,
                                                 Fp64Policy fp64_policy = Fp64Policy::kOff);
@@ -61,11 +63,13 @@ struct RawFunctionSlice {
   std::string_view body;
 };
 
+[[deprecated("Replaced by Clang LibTooling frontend; enable with -DMUDA_ENABLE_LEGACY_COMPILER=ON")]]
 [[nodiscard]] DiagnosticCode ExtractFunctionsFromSource(
     std::string_view source, std::vector<RawFunctionSlice>* out_functions);
 
 void ExtractIncludes(std::string_view source, std::vector<std::string>* out_includes);
 
+[[deprecated("Replaced by Clang LibTooling frontend; enable with -DMUDA_ENABLE_LEGACY_COMPILER=ON")]]
 [[nodiscard]] DiagnosticCode ExtractSharedMemoryAndLowerBody(
     std::string_view raw_body, std::vector<mmir::SharedAllocation>* out_shared,
     std::string* out_lowered_body, std::span<const KernelParameter> parameters = {},

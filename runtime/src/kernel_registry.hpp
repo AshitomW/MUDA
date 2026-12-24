@@ -35,6 +35,7 @@ class KernelRegistry {
 
   void Insert(const void* host_func, std::span<const mudaKernelParamDesc> params,
               id<MTLComputePipelineState> pipeline);
+  void Remove(const void* host_func) noexcept;
   [[nodiscard]] const RegisteredKernel* Find(const void* host_func) const noexcept;
   [[nodiscard]] std::uint64_t Epoch() const noexcept {
     return epoch_.load(std::memory_order_acquire);

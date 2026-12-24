@@ -8,6 +8,7 @@
 
 #include <cstring>
 #include <string.h>
+#include <vector>
 
 #include "cuda.h"
 #include "cuda_runtime.h"
@@ -394,6 +395,31 @@ CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D* pCopy, CUstream hStream) {
   return cuMemcpy2DAsync(pCopy, hStream);
 }
 
+CUresult cuMemcpyBatchAsync(CUdeviceptr* dsts, CUdeviceptr* srcs, size_t* sizes, size_t count,
+                            [[maybe_unused]] CUmemcpyAttributes* attrs,
+                            [[maybe_unused]] size_t* attrsIdxs,
+                            [[maybe_unused]] size_t numAttrs, CUstream hStream) {
+  if (count == 0) {
+    return CUDA_SUCCESS;
+  }
+  if (dsts == nullptr || srcs == nullptr || sizes == nullptr) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  std::vector<void*> dst_ptrs(count, nullptr);
+  std::vector<const void*> src_ptrs(count, nullptr);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (sizes[i] != 0 && (dsts[i] == 0 || srcs[i] == 0)) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    dst_ptrs[i] = reinterpret_cast<void*>(static_cast<uintptr_t>(dsts[i]));
+    src_ptrs[i] = reinterpret_cast<const void*>(static_cast<uintptr_t>(srcs[i]));
+  }
+  auto& rt = muda::runtime::cudart::RuntimeContext::Instance();
+  return muda::runtime::driver::MapCudaError(
+      rt.Transfers().MemcpyBatchAsync(dst_ptrs.data(), src_ptrs.data(), sizes, count, hStream,
+                                      rt.Memory(), rt.Streams(), rt.DefaultQueue()));
+}
+
 CUresult cuMemsetD8(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
   if (N == 0)
     return CUDA_SUCCESS;
@@ -416,7 +442,10 @@ CUresult cuMemsetD16(CUdeviceptr dstDevice, unsigned short us, size_t N) {
     return CUDA_ERROR_INVALID_VALUE;
   auto& rt = muda::runtime::cudart::RuntimeContext::Instance();
   void* dst = reinterpret_cast<void*>(static_cast<uintptr_t>(dstDevice));
-  const std::size_t bytes = N * sizeof(unsigned short);
+  std::size_t bytes = 0;
+  if (__builtin_mul_overflow(N, sizeof(unsigned short), &bytes)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
   if (!rt.Memory().ValidateRange(muda::runtime::cudart::DeviceAddress::FromPointer(dst), bytes)) {
     return CUDA_ERROR_INVALID_VALUE;
   }
@@ -465,8 +494,14 @@ CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUst
   if (dstDevice == 0)
     return CUDA_ERROR_INVALID_VALUE;
   auto& rt = muda::runtime::cudart::RuntimeContext::Instance();
+  if (hStream != nullptr && rt.Streams().Lookup(hStream) == nullptr) {
+    return CUDA_ERROR_INVALID_HANDLE;
+  }
   void* dst = reinterpret_cast<void*>(static_cast<uintptr_t>(dstDevice));
-  const std::size_t bytes = N * sizeof(unsigned int);
+  std::size_t bytes = 0;
+  if (__builtin_mul_overflow(N, sizeof(unsigned int), &bytes)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
   if (!rt.Memory().ValidateRange(muda::runtime::cudart::DeviceAddress::FromPointer(dst), bytes)) {
     return CUDA_ERROR_INVALID_VALUE;
   }

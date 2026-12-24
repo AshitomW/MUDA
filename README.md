@@ -26,15 +26,15 @@ MUDA bridges these differences by translating CUDA C++ and PTX into MSL, providi
 ## What Is Implemented Today
 
 ### 1. Compiler Toolchain (`mudac` & `nvcc`)
-- **Compilation Frontends:** Compiles CUDA C++ (`.cu`) and PTX assembly (`.ptx`) into native macOS executables, shared libraries (`-shared` / `-dynamiclib`), object files (`-c`), Metal Shading Language (`-S`), or precompiled Metal libraries (`--emit-metallib`).
-- **`nvcc` Compatibility Wrapper:** Translates standard `nvcc` flags (`-shared`, `-fPIC`, `-D`, `-U`, `-I`, `-L`, `-l`, `-Xcompiler`, `-Xlinker`, `-gencode`, `-arch`, `--expt-relaxed-constexpr`) so standard build tools (CMake, `setuptools`, PyTorch) can use MUDA as a drop-in compiler.
+- **Compilation Frontends:** Compiles CUDA C++ (`.cu`) via the **Clang 20 LibTooling AST frontend** (default) and PTX assembly (`.ptx`, up to PTX ISA 9.x) into native macOS executables, shared libraries (`-shared` / `-dynamiclib`), object files (`-c`), Metal Shading Language (`-S`, up to `-std=metal4.0`), or precompiled Metal libraries (`--emit-metallib`). The legacy manual string-scanning frontend is preserved in-tree as `[[deprecated]]` and disabled by default (`-DMUDA_ENABLE_LEGACY_COMPILER=OFF`).
+- **`nvcc` Compatibility Wrapper:** Reports CUDA 13.1 (`V13.1.0`) and translates standard `nvcc` flags (`-shared`, `-fPIC`, `-D`, `-U`, `-I`, `-L`, `-l`, `-Xcompiler`, `-Xlinker`, `-gencode`, `-arch=sm_100`/`sm_120`, `--Ofast-compile`, `--diag-suppress`, `-Wno-deprecated-gpu-targets`, `--expt-relaxed-constexpr`) so standard build tools (CMake, `setuptools`, PyTorch) can use MUDA as a drop-in compiler.
 - **Muda Metal Intermediate Representation (MMIR):** Validates kernel signatures, parameter bindings, access qualifiers, and shared memory allocations before emitting MSL.
 - **Content-Addressed Build Cache:** Avoids redundant recompilation by caching artifacts based on source hashes, macro states, and compiler flags.
 - **Zero-Toolchain JIT Resiliency:** Allows compilation and execution on macOS developer environments with only Xcode Command Line Tools installed by embedding MSL source into compiled artifacts and dynamically creating pipeline states via `mudaRegisterKernelFromSource` when offline Metal bytecode tools (`xcrun metal` / `xcrun metallib`) are absent.
 - **Standard `CUDA_HOME` Layout:** Builds a familiar directory structure (`bin/`, `include/`, `lib/`) containing `nvcc`, `mudac`, clean-room headers, and library symlinks.
 
 ### 2. PTX Translation Engine
-- **Fast Table-Driven Parser:** Pure C++ arena-allocated lexer and shift-reduce parser supporting PTX 6.x and 7.x instruction sets.
+- **Fast Table-Driven Parser:** Pure C++ arena-allocated lexer and shift-reduce parser supporting PTX 6.x, 7.x, 8.x, and 9.x directives (`.version 9.0`, `.target sm_100`/`sm_120`, `.abi_preserve`, `.pragma`, `.metadata_section`, `trace.mark`).
 - **Relooper CFG Structurizer:** Analyzes basic blocks and transforms arbitrary branch targets into structured Metal loops and `if`/`else` control flow, with an emulated state-machine dispatcher fallback for irreducible loops.
 - **In-Memory JIT Compilation:** Translates PTX strings into Metal compute pipelines in-process via `cuModuleLoadData` in milliseconds, without spawning subprocesses or writing temporary files to disk.
 
@@ -45,11 +45,13 @@ MUDA bridges these differences by translating CUDA C++ and PTX into MSL, providi
 - **Register-Union State Lifter (`SassLifter`):** Lifts SASS into MSL using the Register-Union State Model (`union Reg32 { uint32_t u; int32_t i; float f; }; thread Reg32 R[256]; thread bool P[8];`), Constant Bank 0 parameter mapping, and unified 64-bit memory addressing.
 - **Transparent Driver JIT Loading:** Routes `.cubin` and `.fatbin` binaries through `cuModuleLoadData` and `ModuleManager::LoadCubin` directly into Metal compute pipeline states.
 
-### 4. CUDA Runtime API (`libcudart`)
-- **Unified & Host Memory:** `cudaMalloc`, `cudaMallocManaged`, `cudaMallocHost`, `cudaFree`, `cudaFreeHost`, and `cudaMallocPitch`.
-- **Segregated Buffer Pool:** Power-of-two size-classed allocator (256 B to 16 MB) that minimizes heap allocation overhead during iterative kernel loops.
-- **Transfers & Fills:** Synchronous and asynchronous 1D and 2D memory copies and sets (`cudaMemcpy`, `cudaMemcpyAsync`, `cudaMemcpy2D`, `cudaMemcpy2DAsync`, `cudaMemset`, `cudaMemsetAsync`, `cudaMemset2D`).
-- **Streams & Events:** Non-blocking and default streams mapped to `MTLCommandQueue`, with GPU timing events mapped to `MTLSharedEvent`.
+### 4. CUDA Runtime API (`libcudart`) — CUDA 13.1 Compatible
+- **Unified, Host & Stream-Ordered Memory:** `cudaMalloc`, `cudaMallocManaged`, `cudaMallocHost`, `cudaFree`, `cudaFreeHost`, `cudaMallocPitch`, `cudaDeviceGetDefaultMemPool`, `cudaMallocAsync`, and `cudaFreeAsync` backed by explicit `MTLResidencySet` tracking.
+- **Segregated Buffer Pool:** Power-of-two size-classed allocator (256 B to 64 MiB) that minimizes heap allocation overhead during iterative kernel loops.
+- **Transfers & Fills:** Synchronous, asynchronous, and batched 1D/2D memory copies and sets (`cudaMemcpy`, `cudaMemcpyAsync`, `cudaMemcpyBatchAsync`, `cudaMemcpy2D`, `cudaMemcpy2DAsync`, `cudaMemset`, `cudaMemsetAsync`, `cudaMemset2D`).
+- **Metal 4.0 Compute Execution:** Runs compute dispatches natively on `MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, and `MTL4ComputeCommandEncoder` on macOS 26+/27 (with automatic Metal 3.2 fallback on macOS 15+, or opt-out via `MUDA_DISABLE_METAL4=1`).
+- **Streams, Events, Capture & Occupancy:** Non-blocking and default streams mapped to Metal queues, GPU timing events mapped to `MTLSharedEvent`, `cudaStreamIsCapturing`, `cudaOccupancyMaxActiveBlocksPerMultiprocessor`, and `cudaOccupancyMaxPotentialBlockSize`.
+- **Clean-Room Modern Headers:** `cuda_runtime.h`, `cuda_runtime_api.h`, `cuda.h`, `cuda_fp16.h`, `cuda_bf16.h`, `vector_types.h`, `math_constants.h`, and `device_launch_parameters.h`.
 - **Core Language & Device Primitives:**
   - **Thread Indexing:** `threadIdx`, `blockIdx`, `blockDim`, `gridDim`.
   - **Shared Memory:** `__shared__` and dynamic `extern __shared__` allocations.
@@ -137,12 +139,17 @@ To keep expectations grounded, here is an honest summary of what MUDA does not d
 ### Prerequisites
 
 * **Hardware:** Any Apple Silicon Mac (M1, M2, M3, M4 or Pro/Max/Ultra).
-* **Operating System:** macOS 14.0 (Sonoma) or newer.
+* **Operating System:** macOS 15.0 (Sequoia) baseline; macOS 26.0+ / 27.0 recommended for full Metal 4.0 execution.
 * **Build Tools:**
   * Xcode Command Line Tools (`xcode-select --install`).
+  * LLVM / Clang 20+ (`brew install llvm`) for the default Clang LibTooling CUDA-C++ frontend.
   * CMake 3.28 or newer.
   * Ninja build system (`brew install ninja`).
   * Python 3.10+ (for tests and Python bindings; `brew install uv` recommended).
+
+### Why GPU (Metal 4) instead of Apple Neural Engine (ANE)?
+
+Apple does not expose a public, general-purpose programmable compute API for the ANE (only CoreML/BNNS static inference graphs, with no arbitrary SIMT threads, atomics, shared memory, warp shuffles, or training). Private `AppleNeuralEngine.framework` APIs are undocumented and fragile across OS updates. Apple's own modern compute/ML roadmap targets the GPU via **Metal 4.0** (`MTL4*`, `MTLResidencySet`, `MTLTensor`), which maps directly to CUDA's programmable compute model with full public API stability.
 
 ---
 

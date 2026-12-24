@@ -19,10 +19,11 @@ namespace muda::runtime::cudart {
 
 inline constexpr std::size_t kMaxEncoderBufferSlots = 31;
 inline constexpr std::size_t kMaxDirtyBuffers = kMaxEncoderBufferSlots;
+inline constexpr std::size_t kMaxBatchDispatches = 256;
 
 struct ComputeDispatchArg {
   bool is_buffer = false;
-  __unsafe_unretained id<MTLBuffer> buffer = nil;
+  id<MTLBuffer> buffer = nil;
   std::size_t offset = 0;
   const void* bytes = nullptr;
   std::size_t size = 0;
@@ -84,6 +85,46 @@ struct EncoderHazardState {
   }
 };
 
+struct Metal4StreamState {
+  id queue = nil;                 // id<MTL4CommandQueue>
+  id allocator = nil;             // id<MTL4CommandAllocator>
+  id active_command_buffer = nil; // id<MTL4CommandBuffer>
+  id active_encoder = nil;        // id<MTL4ComputeCommandEncoder>
+  id arg_table = nil;             // id<MTL4ArgumentTable>
+  id<MTLBuffer> scalar_scratch = nil;
+  std::size_t scalar_offset = 0;
+  id<MTLSharedEvent> sync_event = nil;
+  dispatch_semaphore_t completion_sem = nil;
+  std::uint64_t next_ticket = 1;
+  std::uint64_t last_committed_ticket = 0;
+  std::atomic<std::uint64_t> completed_ticket{0};
+  id<MTLComputePipelineState> active_pipeline = nil;
+  std::size_t active_dispatches = 0;
+  EncoderHazardState encoder_state{};
+  bool initialized = false;
+  bool available = false;
+
+  void Reset() noexcept {
+    queue = nil;
+    allocator = nil;
+    active_command_buffer = nil;
+    active_encoder = nil;
+    arg_table = nil;
+    scalar_scratch = nil;
+    scalar_offset = 0;
+    sync_event = nil;
+    completion_sem = nil;
+    next_ticket = 1;
+    last_committed_ticket = 0;
+    completed_ticket.store(0, std::memory_order_relaxed);
+    active_pipeline = nil;
+    active_dispatches = 0;
+    encoder_state.Reset();
+    initialized = false;
+    available = false;
+  }
+};
+
 struct StreamState {
   id<MTLCommandQueue> queue = nil;
   unsigned int flags = cudaStreamDefault;
@@ -96,6 +137,8 @@ struct StreamState {
   std::size_t active_dispatches = 0;
   EncoderHazardState encoder_state{};
   std::atomic<std::uint64_t> pending_commands{0};
+  std::atomic<std::uint64_t> mtl3_pending_commands{0};
+  Metal4StreamState metal4{};
 };
 
 struct EventState {
@@ -104,6 +147,8 @@ struct EventState {
   mutable std::mutex mutex;
   std::uint64_t recorded_ticket = 0;
   id<MTLCommandBuffer> recorded_command_buffer = nil;
+  dispatch_semaphore_t metal4_done_sem = nil;
+  std::atomic<bool> metal4_pending{false};
   std::atomic<bool> recorded{false};
   std::atomic<double> completion_timestamp_seconds{0.0};
 };

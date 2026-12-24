@@ -64,13 +64,18 @@ void RemoveFile(const std::filesystem::path& path) noexcept {
 
 class ScopedIntermediateCleaner {
  public:
-  ScopedIntermediateCleaner(std::vector<std::filesystem::path> paths, IntermediatePolicy policy)
-      : paths_(std::move(paths)), policy_(policy) {}
+  ScopedIntermediateCleaner(std::vector<std::filesystem::path> paths,
+                            std::filesystem::path temp_dir, IntermediatePolicy policy)
+      : paths_(std::move(paths)), temp_dir_(std::move(temp_dir)), policy_(policy) {}
 
   ~ScopedIntermediateCleaner() {
     if (policy_ == IntermediatePolicy::kRemove) {
       for (const std::filesystem::path& path : paths_) {
         RemoveFile(path);
+      }
+      if (!temp_dir_.empty()) {
+        std::error_code error;
+        std::filesystem::remove_all(temp_dir_, error);
       }
     }
   }
@@ -80,8 +85,17 @@ class ScopedIntermediateCleaner {
 
  private:
   std::vector<std::filesystem::path> paths_;
+  std::filesystem::path temp_dir_;
   IntermediatePolicy policy_;
 };
+
+std::filesystem::path CreatePrivateTempDir() {
+  std::string tmpl = (std::filesystem::temp_directory_path() / "muda_build_XXXXXX").string();
+  if (mkdtemp(tmpl.data()) != nullptr) {
+    return std::filesystem::path(tmpl);
+  }
+  return {};
+}
 
 std::filesystem::path ResolveBaseDirectory(const std::filesystem::path& output,
                                            IntermediatePolicy policy) {
@@ -209,6 +223,7 @@ std::string_view SelectMslSource(const TranslationResult& translation) noexcept 
 }
 
 struct IntermediateArtifacts {
+  std::filesystem::path temp_dir;
   std::filesystem::path metal_path;
   std::filesystem::path air_path;
   std::filesystem::path metallib_path;
@@ -217,9 +232,16 @@ struct IntermediateArtifacts {
 
 IntermediateArtifacts MakeIntermediateArtifacts(const std::filesystem::path& output,
                                                 OutputKind output_kind, IntermediatePolicy policy) {
-  const std::filesystem::path base_dir = ResolveBaseDirectory(output, policy);
-  const std::string stem = MakeIntermediateStem(output, policy);
   IntermediateArtifacts artifacts;
+  std::filesystem::path base_dir;
+  if (policy == IntermediatePolicy::kRemove) {
+    artifacts.temp_dir = CreatePrivateTempDir();
+    base_dir = !artifacts.temp_dir.empty() ? artifacts.temp_dir
+                                           : std::filesystem::temp_directory_path();
+  } else {
+    base_dir = ResolveBaseDirectory(output, policy);
+  }
+  const std::string stem = MakeIntermediateStem(output, policy);
   artifacts.metal_path = base_dir / (stem + ".metal");
   artifacts.air_path = base_dir / (stem + ".air");
   artifacts.metallib_path =
@@ -236,7 +258,7 @@ ScopedIntermediateCleaner MakeIntermediateCleaner(const IntermediateArtifacts& a
     temp_files.push_back(artifacts.metallib_path);
     temp_files.push_back(artifacts.host_cpp_path);
   }
-  return {std::move(temp_files), policy};
+  return {std::move(temp_files), artifacts.temp_dir, policy};
 }
 
 bool IsCacheEnabled(const CompileOptions& options) noexcept {
@@ -330,6 +352,8 @@ BuildMetallibResult BuildOrLoadMetallib(const IntermediateArtifacts& artifacts,
         .metal_standard = options.metal_standard,
         .optimization = options.optimization,
         .dependencies_hash = dep_hash,
+        .frontend_id = CompilerFrontendName(options.frontend),
+        .fp64_policy = options.fp64_policy,
     };
     cache_key = ArtifactCache::ComputeKey(key_input);
     if (cache.CopyCachedMetallibTo(cache_key, artifacts.metallib_path)) {
@@ -356,10 +380,13 @@ BuildMetallibResult BuildOrLoadMetallib(const IntermediateArtifacts& artifacts,
                              .metallib_bytes = std::move(compiled_bytes)};
 }
 
-DiagnosticCode PrepareHostSource(const std::string& source, const TranslationResult& translation,
-                                 const IntermediateArtifacts& artifacts,
-                                 std::string_view msl_source,
-                                 const std::vector<std::uint8_t>* preloaded_metallib) {
+static DiagnosticCode PrepareHostSource(const std::string& source,
+                                        const TranslationResult& translation,
+                                        const IntermediateArtifacts& artifacts,
+                                        std::string_view msl_source,
+                                        const std::vector<std::uint8_t>* preloaded_metallib,
+                                        CompilerFrontend frontend,
+                                        const TranslationOptions& trans_options) {
   std::vector<std::uint8_t> metallib_bytes;
   if (preloaded_metallib != nullptr && !preloaded_metallib->empty()) {
     metallib_bytes = *preloaded_metallib;
@@ -372,8 +399,8 @@ DiagnosticCode PrepareHostSource(const std::string& source, const TranslationRes
     kernels_list.push_back(translation.kernel);
   }
 
-  const HostRewriteResult host_rewritten =
-      RewriteHostCudaToCpp(source, kernels_list, metallib_bytes, msl_source);
+  const HostRewriteResult host_rewritten = RewriteHostCudaToCpp(
+      source, kernels_list, metallib_bytes, msl_source, frontend, trans_options);
   if (!host_rewritten.ok()) {
     return host_rewritten.code;
   }
@@ -502,7 +529,17 @@ CompileResult Compile(const CompileOptions& options) {
     return Failure(DiagnosticCode::kCannotOpenInput);
   }
 
-  const TranslationOptions trans_options{.fp64_policy = options.fp64_policy};
+  TranslationOptions trans_options{
+      .fp64_policy = options.fp64_policy,
+      .frontend = options.frontend,
+      .defines = options.defines,
+      .input_dir = options.input.has_parent_path() ? options.input.parent_path().string()
+                                                   : std::string{},
+  };
+  trans_options.include_dirs.reserve(options.include_dirs.size());
+  for (const auto& inc : options.include_dirs) {
+    trans_options.include_dirs.push_back(inc.string());
+  }
   TranslationResult translation;
   if (options.input.extension() == ".ptx") {
     translation = ptx::TranslatePtxToMsl(source, trans_options);
@@ -567,7 +604,8 @@ CompileResult Compile(const CompileOptions& options) {
 
   const DiagnosticCode host_prep_code = PrepareHostSource(
       source, translation, artifacts, msl_source,
-      metallib_result.metallib_bytes.empty() ? nullptr : &metallib_result.metallib_bytes);
+      metallib_result.metallib_bytes.empty() ? nullptr : &metallib_result.metallib_bytes,
+      options.frontend, trans_options);
   if (host_prep_code != DiagnosticCode::kOk) {
     return Failure(host_prep_code);
   }

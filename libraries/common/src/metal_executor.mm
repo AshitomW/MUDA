@@ -12,11 +12,11 @@
 #include <array>
 
 #include "runtime_context.hpp"
+#include "stream_types.hpp"
 
 namespace muda::libraries {
 namespace {
 
-constexpr std::size_t kMaxBatchDispatches = 256;
 constexpr std::size_t kMaxInlineArgs = 32;
 constexpr std::size_t kPipelineMruSize = 8;
 
@@ -59,7 +59,7 @@ bool LibraryExecutor::ResolveDeviceBuffer(const void* ptr, std::size_t min_bytes
     return false;
   }
   auto& ctx = runtime::cudart::RuntimeContext::Instance();
-  __unsafe_unretained id<MTLBuffer> buf = nil;
+  id<MTLBuffer> buf = nil;
   std::size_t offset = 0;
   std::size_t size = 0;
   const auto addr = runtime::cudart::DeviceAddress::FromPointer(ptr);
@@ -162,6 +162,11 @@ id<MTLComputePipelineState> LibraryExecutor::GetOrLoadPipeline(
                                                               error:&err];
         if (src_contents != nil) {
           MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+          if (@available(macOS 26.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+          } else if (@available(macOS 15.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_2;
+          }
           opts.mathMode = MTLMathModeFast;
           library = [device newLibraryWithSource:src_contents options:opts error:&err];
         }
@@ -298,6 +303,7 @@ cudaError_t LibraryExecutor::EncodeCommandBuffer(
     std::size_t& active_disp = (stream_state != nullptr) ? stream_state->active_dispatches
                                                          : streams.DefaultActiveDispatches();
 
+    streams.EnsureMetal4OrderedBeforeMetal3Locked(stream_state.get());
     streams.EndActiveEncodersLocked(stream_state.get());
 
     if (active_cmd == nil) {
@@ -317,7 +323,7 @@ cudaError_t LibraryExecutor::EncodeCommandBuffer(
       streams.SetDefaultActiveDispatchesAtomic(active_disp);
     }
 
-    if (active_disp >= kMaxBatchDispatches) {
+    if (active_disp >= runtime::cudart::kMaxBatchDispatches) {
       if (stream_state != nullptr) {
         streams.FlushStreamLocked(stream_state.get());
       } else {

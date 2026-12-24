@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -163,15 +164,15 @@ bool CheckCacheWritable(const std::filesystem::path& cache_dir) noexcept {
   if (ec) {
     return false;
   }
-  const std::filesystem::path probe = cache_dir / (".muda_probe_" + std::to_string(getpid()));
-  std::ofstream out(probe, std::ios::binary);
-  if (!out) {
+  std::string tmpl = (cache_dir / ".muda_probe_XXXXXX").string();
+  const int fd = mkstemp(tmpl.data());
+  if (fd < 0) {
     return false;
   }
-  out << "ok";
-  out.close();
-  std::filesystem::remove(probe, ec);
-  return true;
+  const ssize_t written = write(fd, "ok", 2);
+  (void)close(fd);
+  std::filesystem::remove(tmpl, ec);
+  return written == 2;
 }
 
 bool RunRuntimeSmokeTest() noexcept {
@@ -252,7 +253,10 @@ int DoctorCommand(bool json_output, bool run_smoke_test) {
                 << "      \"max_threads_per_threadgroup\": " << d.max_threads_per_threadgroup
                 << ",\n"
                 << "      \"max_threadgroup_memory_bytes\": " << d.max_threadgroup_memory_bytes
-                << "\n"
+                << ",\n"
+                << "      \"metal4_supported\": " << (d.metal4_supported ? "true" : "false") << ",\n"
+                << "      \"residency_set_supported\": "
+                << (d.residency_set_supported ? "true" : "false") << "\n"
                 << "    }" << (i + 1 < devices.size() ? "," : "") << "\n";
     }
     std::cout << "  ]\n"
@@ -269,7 +273,9 @@ int DoctorCommand(bool json_output, bool run_smoke_test) {
               << "  working set: " << device.recommended_working_set_bytes << " bytes\n"
               << "  max buffer length: " << device.max_buffer_length << " bytes\n"
               << "  max threads per threadgroup: " << device.max_threads_per_threadgroup << "\n"
-              << "  max threadgroup memory: " << device.max_threadgroup_memory_bytes << " bytes\n";
+              << "  max threadgroup memory: " << device.max_threadgroup_memory_bytes << " bytes\n"
+              << "  metal 4 support: " << (device.metal4_supported ? "yes" : "no") << "\n"
+              << "  residency sets: " << (device.residency_set_supported ? "yes" : "no") << "\n";
   }
   std::cout << "metal toolchain: " << (toolchain_available ? "available" : "missing") << " ("
             << toolchain_version << ")\n"
@@ -374,7 +380,7 @@ int main(int argc, char** argv) {
       PrintUsage(std::cerr);
       return 2;
     }
-    std::cout << "MUDA " << muda::kVersion << " (CUDA 12.2 compatibility, Apple Silicon Metal)\n";
+    std::cout << "MUDA " << muda::kVersion << " (CUDA 13.1 compatibility, Apple Silicon Metal)\n";
     return 0;
   }
   if (command == "help" || command == "-h" || command == "--help") {

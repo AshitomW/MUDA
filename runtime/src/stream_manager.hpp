@@ -19,6 +19,8 @@
 
 namespace muda::runtime::cudart {
 
+class MemoryManager;
+
 class StreamManager {
  public:
   StreamManager() = default;
@@ -44,6 +46,12 @@ class StreamManager {
 
   void FlushStreamLocked(StreamState* stream) noexcept;
   void FlushDefaultStreamLocked() noexcept;
+  void EnsureMetal4OrderedBeforeMetal3Locked(StreamState* stream_state) noexcept;
+  void WaitForMetal4EventLocked(StreamState* stream_state, id<MTLSharedEvent> event,
+                                std::uint64_t ticket) noexcept;
+  bool TryRecordMetal4EventLocked(StreamState* stream_state, id<MTLSharedEvent> event,
+                                  std::uint64_t ticket,
+                                  std::weak_ptr<EventState> weak_event = {}) noexcept;
   void EndActiveEncodersLocked(StreamState* stream) noexcept;
   cudaError_t EncodeComputeDispatch(id<MTLComputePipelineState> pipeline, MTLSize grid_size,
                                     MTLSize block_size, std::span<const ComputeDispatchArg> args,
@@ -81,12 +89,25 @@ class StreamManager {
     default_active_dispatches_.store(val, std::memory_order_relaxed);
   }
 
+  void SetMemoryManager(MemoryManager* memory) noexcept { memory_ = memory; }
   void Reset() noexcept;
 
  private:
+  bool EnsureMetal4InitializedLocked(Metal4StreamState* m4, id<MTLDevice> device) noexcept;
+  void FlushMetal4Locked(Metal4StreamState* m4, StreamState* stream_state) noexcept;
+  void WaitForMetal4Locked(Metal4StreamState* m4) noexcept;
+  cudaError_t EncodeMetal4ComputeDispatchLocked(Metal4StreamState* m4, StreamState* stream_state,
+                                                id<MTLComputePipelineState> pipeline,
+                                                MTLSize grid_size, MTLSize block_size,
+                                                std::span<const ComputeDispatchArg> args,
+                                                std::size_t shared_mem_bytes,
+                                                id<MTLDevice> device) noexcept;
+
+  MemoryManager* memory_ = nullptr;
   HandleTable<StreamState, HandleKind::kStream> streams_;
   std::atomic<std::size_t> active_stream_count_{0};
   std::atomic<std::uint64_t> default_pending_commands_{0};
+  std::atomic<std::uint64_t> default_mtl3_pending_commands_{0};
   std::atomic<std::size_t> default_active_dispatches_{0};
   std::atomic<cudaError_t> async_error_{cudaSuccess};
   id<MTLCommandBuffer> default_last_command_buffer_ = nil;
@@ -96,6 +117,7 @@ class StreamManager {
   id<MTLComputePipelineState> default_active_pipeline_ = nil;
   std::size_t default_active_dispatches_count_ = 0;
   EncoderHazardState default_encoder_state_{};
+  Metal4StreamState default_metal4_{};
   std::mutex default_stream_mutex_;
 };
 

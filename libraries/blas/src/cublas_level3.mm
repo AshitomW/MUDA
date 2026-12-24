@@ -257,13 +257,41 @@ GetMpsGemmPlanCache() noexcept {
   const std::size_t b_mat_elems = MatrixSpanElements(b_rows, b_cols, ldb);
   const std::size_t c_mat_elems = MatrixSpanElements(m, n, ldc);
 
+  auto batched_bytes = [&](std::size_t mat_elems, long long int stride,
+                           std::size_t* out_bytes) noexcept -> bool {
+    if (batch_count > 1 && stride < 0) {
+      return false;
+    }
+    std::size_t extra = 0;
+    if (batch_count > 1) {
+      if (__builtin_mul_overflow(static_cast<std::size_t>(batch_count - 1),
+                                 static_cast<std::size_t>(stride), &extra)) {
+        return false;
+      }
+    }
+    std::size_t total_elems = 0;
+    if (__builtin_add_overflow(mat_elems, extra, &total_elems)) {
+      return false;
+    }
+    return !__builtin_mul_overflow(total_elems, sizeof(float), out_bytes);
+  };
+
+  std::size_t a_bytes = 0;
+  std::size_t b_bytes = 0;
+  std::size_t c_bytes = 0;
+  if (!batched_bytes(a_mat_elems, strideA, &a_bytes) ||
+      !batched_bytes(b_mat_elems, strideB, &b_bytes) ||
+      !batched_bytes(c_mat_elems, strideC, &c_bytes)) {
+    return CUBLAS_STATUS_INVALID_VALUE;
+  }
+
   auto& exec = LibraryExecutor::Instance();
   ResolvedBuffer buf_a;
   ResolvedBuffer buf_b;
   ResolvedBuffer buf_c;
-  if (!exec.ResolveDeviceBuffer(A, a_mat_elems * sizeof(float), &buf_a) ||
-      !exec.ResolveDeviceBuffer(B, b_mat_elems * sizeof(float), &buf_b) ||
-      !exec.ResolveDeviceBuffer(C, c_mat_elems * sizeof(float), &buf_c)) {
+  if (!exec.ResolveDeviceBuffer(A, a_bytes, &buf_a) ||
+      !exec.ResolveDeviceBuffer(B, b_bytes, &buf_b) ||
+      !exec.ResolveDeviceBuffer(C, c_bytes, &buf_c)) {
     return CUBLAS_STATUS_INVALID_VALUE;
   }
 

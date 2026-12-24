@@ -57,6 +57,8 @@ FLAGS=(
   "-std=c++20"
   "-O3"
   "-flto"
+  "-DMUDA_USE_CLANG_FRONTEND=0"
+  "-DMUDA_ENABLE_LEGACY_COMPILER=1"
   "-s" "WASM=1"
   "-s" "MODULARIZE=1"
   "-s" "EXPORT_NAME=createMudaModule"

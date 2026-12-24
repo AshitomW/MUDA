@@ -57,7 +57,7 @@ struct AllocationRecord {
 struct AllocationMruHit {
   DeviceAddress base_address;
   std::size_t size = 0;
-  __unsafe_unretained id<MTLBuffer> buffer = nil;
+  id<MTLBuffer> buffer = nil;
 };
 
 class AllocationTable {

@@ -160,6 +160,7 @@ enum class MetalStandard : std::uint8_t {
   kMetal30,
   kMetal31,
   kMetal32,
+  kMetal40,
 };
 
 [[nodiscard]] constexpr std::string_view MetalStandardFlag(MetalStandard std_ver) noexcept {
@@ -172,7 +173,27 @@ enum class MetalStandard : std::uint8_t {
       return "-std=metal3.1";
     case MetalStandard::kMetal32:
       return "-std=metal3.2";
+    case MetalStandard::kMetal40:
+      return "-std=metal4.0";
   }
+}
+
+/**
+ * @brief CUDA-C++ compiler frontend selection.
+ */
+enum class CompilerFrontend : std::uint8_t {
+  kClang,
+  kLegacy,
+};
+
+[[nodiscard]] constexpr std::string_view CompilerFrontendName(CompilerFrontend frontend) noexcept {
+  switch (frontend) {
+    case CompilerFrontend::kClang:
+      return "clang-20";
+    case CompilerFrontend::kLegacy:
+      return "legacy";
+  }
+  return "clang-20";
 }
 
 /**
@@ -207,6 +228,7 @@ enum class DiagnosticCode : std::uint8_t {
   kHostCompilationFailed,
   kHostLinkFailed,
   kNativeFp64Unsupported,
+  kLegacyCompilerDisabled,
 };
 
 [[nodiscard]] constexpr std::size_t ScalarByteSize(ScalarType scalar) noexcept {
@@ -386,6 +408,8 @@ enum class DiagnosticCode : std::uint8_t {
       return "ALY-T006";
     case DiagnosticCode::kNativeFp64Unsupported:
       return "ALY-C-401";
+    case DiagnosticCode::kLegacyCompilerDisabled:
+      return "ALY-C019";
   }
   return "ALY-X000";
 }
@@ -451,6 +475,9 @@ enum class DiagnosticCode : std::uint8_t {
       return "native double precision (FP64) is not supported on Apple Silicon; enable emulation "
              "with "
              "--muda-fp64=fast48 or MUDA_FP64=fast48";
+    case DiagnosticCode::kLegacyCompilerDisabled:
+      return "legacy manual compiler frontend is deprecated and disabled; rebuild with "
+             "-DMUDA_ENABLE_LEGACY_COMPILER=ON to use it";
   }
   return "unknown compiler error";
 }

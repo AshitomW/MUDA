@@ -212,6 +212,59 @@ bool TestParseSharedMemoryAndBarriers() {
   return true;
 }
 
+bool TestParsePtx9Directives() {
+  constexpr std::string_view kPtx9Source = R"PTX(
+.version 9.0
+.target sm_120
+.address_size 64
+
+.visible .entry blackwell_kernel(
+    .param .u64 out_data
+)
+.abi_preserve 8
+{
+    .pragma "enable_smem_spilling";
+    .pragma "frequency 32";
+    .reg .b32 %r<2>;
+    trace.mark 1;
+    mov.u32 %r1, %tid.x;
+    ret;
+}
+)PTX";
+
+  muda::compiler::ptx::Arena arena;
+  muda::compiler::ptx::Lexer lexer(kPtx9Source);
+  muda::compiler::ptx::Parser parser(lexer, arena);
+  const muda::compiler::ptx::ParseResult result = parser.ParseProgram();
+  if (!Expect(result.ok(), result.error_message.c_str()))
+    return false;
+  if (!Expect(result.program.functions.size() == 1 &&
+                  result.program.functions[0].name == "blackwell_kernel",
+              "PTX 9.0 kernel should parse cleanly"))
+    return false;
+
+  constexpr std::string_view kClusterPtx = R"PTX(
+.version 9.0
+.target sm_100
+.address_size 64
+
+.visible .entry cluster_kernel() .blocksareclusters
+{
+    ret;
+}
+)PTX";
+  muda::compiler::ptx::Arena arena2;
+  muda::compiler::ptx::Lexer lexer2(kClusterPtx);
+  muda::compiler::ptx::Parser parser2(lexer2, arena2);
+  const muda::compiler::ptx::ParseResult cluster_res = parser2.ParseProgram();
+  if (!Expect(!cluster_res.ok() &&
+                  cluster_res.error_message.find(".blocksareclusters") != std::string::npos,
+              "PTX .blocksareclusters should be cleanly rejected"))
+    return false;
+
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -220,6 +273,8 @@ int main() {
   if (!TestParseSharedMemoryAndBarriers())
     return 1;
   if (!TestControlFlowGraph())
+    return 1;
+  if (!TestParsePtx9Directives())
     return 1;
 
   std::cout << "ptx_parser_test: all tests passed!\n";

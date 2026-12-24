@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "vector_types.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -181,17 +183,9 @@ struct cudaPointerAttributes {
 };
 
 /**
- * @brief Three-dimensional grid or thread-block extent.
+ * @brief Three-dimensional grid or thread-block extent and vector types are defined in
+ *        vector_types.h.
  */
-struct dim3 {
-  unsigned int x;
-  unsigned int y;
-  unsigned int z;
-#ifdef __cplusplus
-  constexpr dim3(unsigned int vx = 1, unsigned int vy = 1, unsigned int vz = 1)
-      : x(vx), y(vy), z(vz) {}
-#endif
-};
 
 struct __half {
   unsigned short x;
@@ -204,127 +198,33 @@ struct __half2 {
 };
 using half2 = __half2;
 
-struct float2 {
-  float x, y;
-};
-struct float3 {
-  float x, y, z;
-};
-struct float4 {
-  float x, y, z, w;
-};
-struct int2 {
-  int x, y;
-};
-struct int3 {
-  int x, y, z;
-};
-struct int4 {
-  int x, y, z, w;
-};
-struct uint2 {
-  unsigned int x, y;
-};
-struct uint3 {
-  unsigned int x, y, z;
-};
-struct uint4 {
-  unsigned int x, y, z, w;
-};
-struct double2 {
-  double x, y;
-};
-struct double3 {
-  double x, y, z;
-};
-struct double4 {
-  double x, y, z, w;
+/**
+ * @brief CUDA 12.8 / 13.x batched memory copy flags and attributes.
+ */
+enum cudaMemcpyFlags : std::uint32_t {
+  cudaMemcpyFlagDefault = 0x00u,
+  cudaMemcpyFlagPreferOverlapWithCompute = 0x01u
 };
 
-static inline float2 make_float2(float x, float y) {
-  float2 v;
-  v.x = x;
-  v.y = y;
-  return v;
-}
-static inline float3 make_float3(float x, float y, float z) {
-  float3 v;
-  v.x = x;
-  v.y = y;
-  v.z = z;
-  return v;
-}
-static inline float4 make_float4(float x, float y, float z, float w) {
-  float4 v;
-  v.x = x;
-  v.y = y;
-  v.z = z;
-  v.w = w;
-  return v;
-}
-static inline int2 make_int2(int x, int y) {
-  int2 v;
-  v.x = x;
-  v.y = y;
-  return v;
-}
-static inline int3 make_int3(int x, int y, int z) {
-  int3 v;
-  v.x = x;
-  v.y = y;
-  v.z = z;
-  return v;
-}
-static inline int4 make_int4(int x, int y, int z, int w) {
-  int4 v;
-  v.x = x;
-  v.y = y;
-  v.z = z;
-  v.w = w;
-  return v;
-}
-static inline uint2 make_uint2(unsigned int x, unsigned int y) {
-  uint2 v;
-  v.x = x;
-  v.y = y;
-  return v;
-}
-static inline uint3 make_uint3(unsigned int x, unsigned int y, unsigned int z) {
-  uint3 v;
-  v.x = x;
-  v.y = y;
-  v.z = z;
-  return v;
-}
-static inline uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, unsigned int w) {
-  uint4 v;
-  v.x = x;
-  v.y = y;
-  v.z = z;
-  v.w = w;
-  return v;
-}
-static inline double2 make_double2(double x, double y) {
-  double2 v;
-  v.x = x;
-  v.y = y;
-  return v;
-}
-static inline double3 make_double3(double x, double y, double z) {
-  double3 v;
-  v.x = x;
-  v.y = y;
-  v.z = z;
-  return v;
-}
-static inline double4 make_double4(double x, double y, double z, double w) {
-  double4 v;
-  v.x = x;
-  v.y = y;
-  v.z = z;
-  v.w = w;
-  return v;
-}
+struct cudaMemcpyAttributes {
+  unsigned int flags;
+  unsigned int srcAccessOrder;
+  int reserved[2];
+};
+
+/**
+ * @brief CUDA stream capture status (CUDA Graphs compatibility).
+ */
+enum cudaStreamCaptureStatus : std::uint8_t {
+  cudaStreamCaptureStatusNone = 0,
+  cudaStreamCaptureStatusActive = 1,
+  cudaStreamCaptureStatusInvalidated = 2
+};
+
+/**
+ * @brief Opaque CUDA memory pool handle (stream-ordered allocations).
+ */
+using cudaMemPool_t = struct CUmemPoolHandle_st*;
 
 /**
  * @brief Opaque CUDA stream handle.
@@ -445,6 +345,44 @@ cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void
 #else
 cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void** args,
                              size_t sharedMem, cudaStream_t stream);
+#endif
+
+/* Stream-Ordered Memory Pool API (CUDA 11.2 - 13.x) */
+cudaError_t cudaDeviceGetDefaultMemPool(cudaMemPool_t* memPool, int device);
+#ifdef __cplusplus
+cudaError_t cudaMallocAsync(void** devPtr, size_t size, cudaStream_t hStream = nullptr);
+cudaError_t cudaFreeAsync(void* devPtr, cudaStream_t hStream = nullptr);
+#else
+cudaError_t cudaMallocAsync(void** devPtr, size_t size, cudaStream_t hStream);
+cudaError_t cudaFreeAsync(void* devPtr, cudaStream_t hStream);
+#endif
+
+/* Batched Async Transfers (CUDA 12.8 / 13.x) */
+#ifdef __cplusplus
+cudaError_t cudaMemcpyBatchAsync(void* const* dsts, const void* const* srcs, const size_t* sizes,
+                                 size_t count, const struct cudaMemcpyAttributes* attrs,
+                                 const size_t* attrsIdxs, size_t numAttrs,
+                                 cudaStream_t stream = nullptr);
+#else
+cudaError_t cudaMemcpyBatchAsync(void* const* dsts, const void* const* srcs, const size_t* sizes,
+                                 size_t count, const struct cudaMemcpyAttributes* attrs,
+                                 const size_t* attrsIdxs, size_t numAttrs, cudaStream_t stream);
+#endif
+
+/* Stream Capture Query */
+cudaError_t cudaStreamIsCapturing(cudaStream_t stream, cudaStreamCaptureStatus* pCaptureStatus);
+
+/* Occupancy API */
+#ifdef __cplusplus
+cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks, const void* func,
+                                                          int blockSize, size_t dynamicSMemSize = 0);
+cudaError_t cudaOccupancyMaxPotentialBlockSize(int* minGridSize, int* blockSize, const void* func,
+                                               size_t dynamicSMemSize = 0, int blockSizeLimit = 0);
+#else
+cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks, const void* func,
+                                                          int blockSize, size_t dynamicSMemSize);
+cudaError_t cudaOccupancyMaxPotentialBlockSize(int* minGridSize, int* blockSize, const void* func,
+                                               size_t dynamicSMemSize, int blockSizeLimit);
 #endif
 
 /* Error Handling */

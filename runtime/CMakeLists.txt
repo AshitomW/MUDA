@@ -1,5 +1,4 @@
-add_library(
-  muda_runtime
+set(MUDA_RUNTIME_SOURCES
   src/allocation_table.mm
   src/buffer.mm
   src/buffer_pool.mm
@@ -20,6 +19,28 @@ add_library(
   src/stream_manager.mm
   src/transfer_manager.mm
 )
+
+add_library(muda_runtime_obj OBJECT ${MUDA_RUNTIME_SOURCES})
+set_target_properties(muda_runtime_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(
+  muda_runtime_obj
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+    $<BUILD_INTERFACE:${MUDA_GENERATED_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    $<TARGET_PROPERTY:muda_compiler,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_compile_features(muda_runtime_obj PUBLIC cxx_std_20)
+target_compile_options(muda_runtime_obj PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+target_link_libraries(
+  muda_runtime_obj
+  PRIVATE
+    muda_warnings
+)
+
+add_library(muda_runtime STATIC $<TARGET_OBJECTS:muda_runtime_obj>)
 add_library(muda::runtime ALIAS muda_runtime)
 
 target_include_directories(
@@ -30,40 +51,18 @@ target_include_directories(
     $<BUILD_INTERFACE:${MUDA_GENERATED_DIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-
 target_compile_features(muda_runtime PUBLIC cxx_std_20)
-target_compile_options(muda_runtime PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_libraries(
   muda_runtime
-  PRIVATE
+  PUBLIC
     muda_compiler
+  PRIVATE
     muda_warnings
     "-framework Foundation"
     "-framework Metal"
 )
 
-add_library(
-  cuda SHARED
-  src/allocation_table.mm
-  src/buffer.mm
-  src/buffer_pool.mm
-  src/cuda_runtime.mm
-  src/device.mm
-  src/device_manager.mm
-  src/driver/driver_context.mm
-  src/driver/driver_exec.mm
-  src/driver/driver_memory.mm
-  src/error_state.cpp
-  src/event_manager.mm
-  src/kernel.mm
-  src/kernel_registry.mm
-  src/launch_engine.mm
-  src/memory_manager.mm
-  src/module_manager.mm
-  src/runtime_context.mm
-  src/stream_manager.mm
-  src/transfer_manager.mm
-)
+add_library(cuda SHARED $<TARGET_OBJECTS:muda_runtime_obj>)
 target_include_directories(
   cuda
   PUBLIC
@@ -73,7 +72,6 @@ target_include_directories(
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_compile_features(cuda PUBLIC cxx_std_20)
-target_compile_options(cuda PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_libraries(
   cuda
   PRIVATE

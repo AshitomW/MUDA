@@ -237,12 +237,88 @@ bool TestPlanManyBatched() {
   return true;
 }
 
+bool TestConcurrentTwoStreamSameSize() {
+  std::cout << "Testing concurrent two-stream same-size cuFFT C2C isolation...\n";
+  constexpr int kN = 256;
+  cudaStream_t s1 = nullptr;
+  cudaStream_t s2 = nullptr;
+  if (!Expect(cudaStreamCreate(&s1) == cudaSuccess && cudaStreamCreate(&s2) == cudaSuccess,
+              "cudaStreamCreate for concurrent cuFFT")) {
+    return false;
+  }
+
+  cufftHandle p1 = 0;
+  cufftHandle p2 = 0;
+  if (!Expect(cufftPlan1d(&p1, kN, CUFFT_C2C, 1) == CUFFT_SUCCESS &&
+                  cufftPlan1d(&p2, kN, CUFFT_C2C, 1) == CUFFT_SUCCESS,
+              "cufftPlan1d for concurrent plans") ||
+      !Expect(cufftSetStream(p1, s1) == CUFFT_SUCCESS && cufftSetStream(p2, s2) == CUFFT_SUCCESS,
+              "cufftSetStream for concurrent plans")) {
+    return false;
+  }
+
+  std::vector<cufftComplex> h_in1(kN);
+  std::vector<cufftComplex> h_in2(kN);
+  for (int i = 0; i < kN; ++i) {
+    const float t = static_cast<float>(i) / static_cast<float>(kN);
+    h_in1[static_cast<std::size_t>(i)] = {
+        std::cos(2.0f * std::numbers::pi_v<float> * 3.0f * t),
+        std::sin(2.0f * std::numbers::pi_v<float> * 5.0f * t)};
+    h_in2[static_cast<std::size_t>(i)] = {
+        2.0f * std::sin(2.0f * std::numbers::pi_v<float> * 7.0f * t),
+        -1.5f * std::cos(2.0f * std::numbers::pi_v<float> * 2.0f * t)};
+  }
+
+  cufftComplex* d_1 = nullptr;
+  cufftComplex* d_2 = nullptr;
+  cudaMalloc(reinterpret_cast<void**>(&d_1), kN * sizeof(cufftComplex));
+  cudaMalloc(reinterpret_cast<void**>(&d_2), kN * sizeof(cufftComplex));
+  cudaMemcpyAsync(d_1, h_in1.data(), kN * sizeof(cufftComplex), cudaMemcpyHostToDevice, s1);
+  cudaMemcpyAsync(d_2, h_in2.data(), kN * sizeof(cufftComplex), cudaMemcpyHostToDevice, s2);
+
+  if (!Expect(cufftExecC2C(p1, d_1, d_1, CUFFT_FORWARD) == CUFFT_SUCCESS &&
+                  cufftExecC2C(p2, d_2, d_2, CUFFT_FORWARD) == CUFFT_SUCCESS &&
+                  cufftExecC2C(p1, d_1, d_1, CUFFT_INVERSE) == CUFFT_SUCCESS &&
+                  cufftExecC2C(p2, d_2, d_2, CUFFT_INVERSE) == CUFFT_SUCCESS,
+              "concurrent forward+inverse cuFFT launches")) {
+    return false;
+  }
+
+  std::vector<cufftComplex> h_out1(kN);
+  std::vector<cufftComplex> h_out2(kN);
+  cudaMemcpyAsync(h_out1.data(), d_1, kN * sizeof(cufftComplex), cudaMemcpyDeviceToHost, s1);
+  cudaMemcpyAsync(h_out2.data(), d_2, kN * sizeof(cufftComplex), cudaMemcpyDeviceToHost, s2);
+  if (!Expect(cudaStreamSynchronize(s1) == cudaSuccess && cudaStreamSynchronize(s2) == cudaSuccess,
+              "cudaStreamSynchronize for concurrent cuFFT")) {
+    return false;
+  }
+
+  const float scale = 1.0f / static_cast<float>(kN);
+  for (int i = 0; i < kN; ++i) {
+    const auto idx = static_cast<std::size_t>(i);
+    if (!ExpectClose(h_out1[idx].x * scale, h_in1[idx].x, 1e-3f, "stream1 real") ||
+        !ExpectClose(h_out1[idx].y * scale, h_in1[idx].y, 1e-3f, "stream1 imag") ||
+        !ExpectClose(h_out2[idx].x * scale, h_in2[idx].x, 1e-3f, "stream2 real") ||
+        !ExpectClose(h_out2[idx].y * scale, h_in2[idx].y, 1e-3f, "stream2 imag")) {
+      return false;
+    }
+  }
+
+  cudaFree(d_1);
+  cudaFree(d_2);
+  cufftDestroy(p1);
+  cufftDestroy(p2);
+  cudaStreamDestroy(s1);
+  cudaStreamDestroy(s2);
+  return true;
+}
+
 }  // namespace
 
 int main() {
   // Power-of-two (256 -> Stockham Radix-2) and non-power-of-two (60 -> General Radix)
   if (!Test1DC2CRoundTrip(256) || !Test1DC2CRoundTrip(60) || !Test1DR2CC2RRoundTrip() ||
-      !Test2DAnd3DC2C() || !TestPlanManyBatched()) {
+      !Test2DAnd3DC2C() || !TestPlanManyBatched() || !TestConcurrentTwoStreamSameSize()) {
     return 1;
   }
   std::cout << "ALL CUFFT TESTS PASSED!\n";

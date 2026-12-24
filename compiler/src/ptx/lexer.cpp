@@ -40,6 +40,10 @@ TokenKind LookupDirectiveOrType(std::string_view text) noexcept {
       {".extern", TokenKind::kDirectiveExtern},
       {".file", TokenKind::kDirectiveFile},
       {".loc", TokenKind::kDirectiveLoc},
+      {".pragma", TokenKind::kDirectivePragma},
+      {".abi_preserve", TokenKind::kDirectiveAbiPreserve},
+      {".blocksareclusters", TokenKind::kDirectiveBlocksAreClusters},
+      {".metadata_section", TokenKind::kDirectiveMetadataSection},
 
       {".pred", TokenKind::kTypePred},
       {".b8", TokenKind::kTypeB8},

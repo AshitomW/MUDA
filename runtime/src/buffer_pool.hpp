@@ -38,9 +38,10 @@ class BufferPool {
   BufferPool& operator=(BufferPool&&) = delete;
 
   [[nodiscard]] id<MTLBuffer> Acquire(std::size_t size, id<MTLDevice> device,
-                                      std::size_t* out_capacity) noexcept;
-  void Release(id<MTLBuffer> buffer, std::size_t capacity) noexcept;
-  void Purge() noexcept;
+                                      std::size_t* out_capacity,
+                                      std::vector<id<MTLBuffer>>* evicted = nullptr) noexcept;
+  [[nodiscard]] bool Release(id<MTLBuffer> buffer, std::size_t capacity) noexcept;
+  void Purge(std::vector<id<MTLBuffer>>* evicted = nullptr) noexcept;
 
   [[nodiscard]] std::size_t TotalCachedBytes() const noexcept;
   [[nodiscard]] bool IsEnabled() const noexcept;

@@ -62,6 +62,7 @@ std::vector<FatbinPayload> FatbinParser::Parse(std::span<const std::uint8_t> dat
 
   const std::uint32_t magic = ReadU32(data.data());
   std::size_t offset = 0;
+  bool header_corrupt = false;
 
   if (magic == kFatbinMagic64) {
     if (data.size() < sizeof(FatbinHeader64)) {
@@ -70,20 +71,23 @@ std::vector<FatbinPayload> FatbinParser::Parse(std::span<const std::uint8_t> dat
     const std::uint16_t hdr_size = ReadU16(data.data() + 6);
     offset = (hdr_size >= sizeof(FatbinHeader64)) ? hdr_size : sizeof(FatbinHeader64);
     const std::uint64_t total_size = ReadU64(data.data() + 8);
-    const std::size_t limit = (total_size > 0 && total_size <= data.size())
-                                  ? static_cast<std::size_t>(total_size)
-                                  : data.size();
+    if (total_size > data.size()) {
+      return payloads;
+    }
+    const std::size_t limit = (total_size > 0) ? static_cast<std::size_t>(total_size) : data.size();
 
     while (offset + 16 <= limit) {
       // Entry record in 64-bit fatbinary
       const std::uint16_t entry_kind = ReadU16(data.data() + offset);
       const std::uint16_t entry_hdr_size = ReadU16(data.data() + offset + 2);
-      if (entry_hdr_size < 16 || offset + entry_hdr_size > limit) {
+      if (entry_hdr_size < 16 || entry_hdr_size > limit - offset) {
+        header_corrupt = true;
         break;
       }
 
       const std::uint64_t payload_size = ReadU64(data.data() + offset + 8);
-      if (offset + entry_hdr_size + payload_size > limit) {
+      if (payload_size > limit - (offset + entry_hdr_size)) {
+        header_corrupt = true;
         break;
       }
 
@@ -126,16 +130,21 @@ std::vector<FatbinPayload> FatbinParser::Parse(std::span<const std::uint8_t> dat
     const std::uint16_t hdr_size = ReadU16(data.data() + 6);
     offset = (hdr_size >= sizeof(FatbinHeader32)) ? hdr_size : sizeof(FatbinHeader32);
     const std::uint32_t total_size = ReadU32(data.data() + 8);
-    const std::size_t limit = (total_size > 0 && total_size <= data.size()) ? total_size : data.size();
+    if (total_size > data.size()) {
+      return payloads;
+    }
+    const std::size_t limit = (total_size > 0) ? total_size : data.size();
 
     while (offset + 12 <= limit) {
       const std::uint16_t entry_kind = ReadU16(data.data() + offset);
       const std::uint16_t entry_hdr_size = ReadU16(data.data() + offset + 2);
-      if (entry_hdr_size < 12 || offset + entry_hdr_size > limit) {
+      if (entry_hdr_size < 12 || entry_hdr_size > limit - offset) {
+        header_corrupt = true;
         break;
       }
       const std::uint32_t payload_size = ReadU32(data.data() + offset + 4);
-      if (offset + entry_hdr_size + payload_size > limit) {
+      if (payload_size > limit - (offset + entry_hdr_size)) {
+        header_corrupt = true;
         break;
       }
 
@@ -161,8 +170,8 @@ std::vector<FatbinPayload> FatbinParser::Parse(std::span<const std::uint8_t> dat
   }
 
   // Resilient heuristic scanner fallback:
-  // If structured records were unreadable or non-standard, scan data for embedded PTX or ELF markers
-  if (payloads.empty()) {
+  // Only scan non-standard payloads when the structured header itself was not corrupt.
+  if (!header_corrupt && payloads.empty()) {
     std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
     std::size_t ptx_pos = text.find(".version");
     while (ptx_pos != std::string_view::npos) {

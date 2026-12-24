@@ -259,6 +259,11 @@ cudaError_t LaunchEngine::RegisterKernelFromSource(const void* host_func, const 
       return RecordError(cudaErrorInvalidValue);
     }
     MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 26.0, *)) {
+      options.languageVersion = MTLLanguageVersion4_0;
+    } else if (@available(macOS 15.0, *)) {
+      options.languageVersion = MTLLanguageVersion3_2;
+    }
     options.mathMode = MTLMathModeFast;
     NSError* error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:source_str options:options error:&error];
@@ -278,6 +283,14 @@ cudaError_t LaunchEngine::RegisterKernelPipeline(const void* host_func,
   std::unique_lock<std::shared_mutex> lock(mutex_);
   kernels_.Insert(host_func, params, pipeline);
   return cudaSuccess;
+}
+
+void LaunchEngine::UnregisterKernel(const void* host_func) noexcept {
+  if (host_func == nullptr) {
+    return;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  kernels_.Remove(host_func);
 }
 
 void LaunchEngine::Clear() noexcept {

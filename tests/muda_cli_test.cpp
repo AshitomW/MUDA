@@ -112,7 +112,7 @@ bool TestCacheSubcommands(const std::string& muda_bin) {
 
   const muda::compiler::ArtifactCache cache(temp_cache.path());
   const std::array<std::uint8_t, 8> valid_metallib = {'M', 'T', 'L', 'B', 1, 2, 3, 4};
-  if (!Expect(cache.Store("valid_entry_01", valid_metallib), "Failed to store valid cache entry")) {
+  if (!Expect(cache.Store("0000000000000001", valid_metallib), "Failed to store valid cache entry")) {
     return false;
   }
 
