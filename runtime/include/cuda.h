@@ -301,6 +301,12 @@ struct CUDA_MEMCPY2D {
 };
 using CUDA_MEMCPY2D_st = CUDA_MEMCPY2D;
 
+struct CUmemcpyAttributes {
+  unsigned int flags;
+  unsigned int srcAccessOrder;
+  int reserved[2];
+};
+
 using CUstreamCallback = void (*)(CUstream hStream, CUresult status, void* userData);
 using CUoccupancyB2DSize = size_t (*)(int blockSize);
 
@@ -392,6 +398,9 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size
                               CUstream hStream);
 CUresult cuMemcpyAsync(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount,
                        CUstream hStream);
+CUresult cuMemcpyBatchAsync(CUdeviceptr* dsts, CUdeviceptr* srcs, size_t* sizes, size_t count,
+                            CUmemcpyAttributes* attrs, size_t* attrsIdxs, size_t numAttrs,
+                            CUstream hStream);
 CUresult cuMemcpy2D(const CUDA_MEMCPY2D* pCopy);
 CUresult cuMemcpy2D_v2(const CUDA_MEMCPY2D* pCopy);
 CUresult cuMemcpy2DAsync(const CUDA_MEMCPY2D* pCopy, CUstream hStream);

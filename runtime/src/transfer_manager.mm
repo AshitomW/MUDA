@@ -248,6 +248,34 @@ cudaError_t TransferManager::MemcpyAsync(void* dst, const void* src, std::size_t
   return cudaSuccess;
 }
 
+cudaError_t TransferManager::MemcpyBatchAsync(void* const* dsts, const void* const* srcs,
+                                             const std::size_t* sizes, std::size_t count,
+                                             cudaStream_t stream_handle,
+                                             const MemoryManager& memory, StreamManager& streams,
+                                             id<MTLCommandQueue> default_queue) noexcept {
+  if (count == 0) {
+    return cudaSuccess;
+  }
+  if (dsts == nullptr || srcs == nullptr || sizes == nullptr) {
+    return RecordError(cudaErrorInvalidValue);
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    if (sizes[i] == 0) {
+      continue;
+    }
+    if (dsts[i] == nullptr || srcs[i] == nullptr) {
+      return RecordError(cudaErrorInvalidValue);
+    }
+    const cudaError_t status =
+        MemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault, stream_handle, memory, streams,
+                    default_queue);
+    if (status != cudaSuccess) {
+      return status;
+    }
+  }
+  return cudaSuccess;
+}
+
 cudaError_t TransferManager::Memcpy2D(void* dst, std::size_t dpitch, const void* src,
                                       std::size_t spitch, std::size_t width, std::size_t height,
                                       cudaMemcpyKind kind, const MemoryManager& memory,

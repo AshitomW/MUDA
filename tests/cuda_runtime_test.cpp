@@ -819,6 +819,98 @@ bool TestStreamsAndEvents() {
   return true;
 }
 
+bool TestCuda13CompatAPIs() {
+  int rt_ver = 0;
+  int drv_ver = 0;
+  if (!Expect(cudaRuntimeGetVersion(&rt_ver) == cudaSuccess && rt_ver == 13010,
+              "cudaRuntimeGetVersion should report CUDA 13.1 (13010)")) {
+    return false;
+  }
+  if (!Expect(cudaDriverGetVersion(&drv_ver) == cudaSuccess && drv_ver == 13010,
+              "cudaDriverGetVersion should report CUDA 13.1 (13010)")) {
+    return false;
+  }
+
+  cudaMemPool_t pool = nullptr;
+  if (!Expect(cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool != nullptr,
+              "cudaDeviceGetDefaultMemPool should succeed")) {
+    return false;
+  }
+
+  cudaStream_t stream = nullptr;
+  if (!Expect(cudaStreamCreate(&stream) == cudaSuccess, "cudaStreamCreate should succeed")) {
+    return false;
+  }
+
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusActive;
+  if (!Expect(cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                  cap_status == cudaStreamCaptureStatusNone,
+              "cudaStreamIsCapturing should report None")) {
+    return false;
+  }
+
+  int num_blocks = 0;
+  int min_grid = 0;
+  int block_size = 0;
+  if (!Expect(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&num_blocks, nullptr, 256, 0) ==
+                      cudaSuccess &&
+                  num_blocks > 0,
+              "cudaOccupancyMaxActiveBlocksPerMultiprocessor should succeed")) {
+    return false;
+  }
+  if (!Expect(cudaOccupancyMaxPotentialBlockSize(&min_grid, &block_size, nullptr, 0, 128) ==
+                      cudaSuccess &&
+                  block_size == 128 && min_grid > 0,
+              "cudaOccupancyMaxPotentialBlockSize should honor blockSizeLimit")) {
+    return false;
+  }
+
+  void* d_a = nullptr;
+  void* d_b = nullptr;
+  constexpr std::size_t kBytes = 1024;
+  if (!Expect(cudaMallocAsync(&d_a, kBytes, stream) == cudaSuccess &&
+                  cudaMallocAsync(&d_b, kBytes, stream) == cudaSuccess,
+              "cudaMallocAsync should succeed")) {
+    return false;
+  }
+
+  std::vector<std::uint8_t> h_src1(kBytes, 0xABu);
+  std::vector<std::uint8_t> h_src2(kBytes, 0xCDu);
+  std::vector<std::uint8_t> h_dst1(kBytes, 0);
+  std::vector<std::uint8_t> h_dst2(kBytes, 0);
+  void* dsts_h2d[2] = {d_a, d_b};
+  const void* srcs_h2d[2] = {h_src1.data(), h_src2.data()};
+  const size_t sizes[2] = {kBytes, kBytes};
+  cudaMemcpyAttributes attr{};
+  attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+  const size_t attr_idxs[1] = {0};
+  if (!Expect(cudaMemcpyBatchAsync(dsts_h2d, srcs_h2d, sizes, 2, &attr, attr_idxs, 1, stream) ==
+                  cudaSuccess,
+              "cudaMemcpyBatchAsync H2D should succeed")) {
+    return false;
+  }
+  void* dsts_d2h[2] = {h_dst1.data(), h_dst2.data()};
+  const void* srcs_d2h[2] = {d_a, d_b};
+  if (!Expect(cudaMemcpyBatchAsync(dsts_d2h, srcs_d2h, sizes, 2, &attr, attr_idxs, 1, stream) ==
+                      cudaSuccess &&
+                  cudaStreamSynchronize(stream) == cudaSuccess,
+              "cudaMemcpyBatchAsync D2H should succeed")) {
+    return false;
+  }
+  if (!Expect(h_dst1 == h_src1 && h_dst2 == h_src2,
+              "cudaMemcpyBatchAsync round-trip data mismatch")) {
+    return false;
+  }
+
+  if (!Expect(cudaFreeAsync(d_a, stream) == cudaSuccess &&
+                  cudaFreeAsync(d_b, stream) == cudaSuccess &&
+                  cudaStreamDestroy(stream) == cudaSuccess,
+              "cudaFreeAsync and stream cleanup should succeed")) {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -853,6 +945,10 @@ int main() {
   }
 
   if (!TestKernelLaunch()) {
+    return 1;
+  }
+
+  if (!TestCuda13CompatAPIs()) {
     return 1;
   }
 

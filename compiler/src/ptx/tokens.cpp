@@ -50,6 +50,14 @@ std::string_view TokenKindName(TokenKind kind) noexcept {
       return ".file";
     case TokenKind::kDirectiveLoc:
       return ".loc";
+    case TokenKind::kDirectivePragma:
+      return ".pragma";
+    case TokenKind::kDirectiveAbiPreserve:
+      return ".abi_preserve";
+    case TokenKind::kDirectiveBlocksAreClusters:
+      return ".blocksareclusters";
+    case TokenKind::kDirectiveMetadataSection:
+      return ".metadata_section";
 
     case TokenKind::kTypePred:
       return ".pred";

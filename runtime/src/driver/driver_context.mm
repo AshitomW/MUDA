@@ -463,7 +463,7 @@ CUresult cuCtxGetApiVersion([[maybe_unused]] CUcontext ctx, unsigned int* versio
   if (version == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  *version = 12000;
+  *version = 13010;
   return CUDA_SUCCESS;
 }
 

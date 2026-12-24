@@ -138,8 +138,8 @@ nvrtcResult nvrtcVersion(int* major, int* minor) {
   if (major == nullptr || minor == nullptr) {
     return NVRTC_ERROR_INVALID_INPUT;
   }
-  *major = 12;
-  *minor = 2;
+  *major = 13;
+  *minor = 1;
   return NVRTC_SUCCESS;
 }
 

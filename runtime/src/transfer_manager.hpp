@@ -36,6 +36,11 @@ class TransferManager {
                           cudaStream_t stream_handle, const MemoryManager& memory,
                           StreamManager& streams, id<MTLCommandQueue> default_queue) noexcept;
 
+  cudaError_t MemcpyBatchAsync(void* const* dsts, const void* const* srcs, const std::size_t* sizes,
+                               std::size_t count, cudaStream_t stream_handle,
+                               const MemoryManager& memory, StreamManager& streams,
+                               id<MTLCommandQueue> default_queue) noexcept;
+
   cudaError_t Memcpy2D(void* dst, std::size_t dpitch, const void* src, std::size_t spitch,
                        std::size_t width, std::size_t height, cudaMemcpyKind kind,
                        const MemoryManager& memory, StreamManager& streams,

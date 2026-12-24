@@ -304,6 +304,78 @@ cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void
   });
 }
 
+cudaError_t cudaDeviceGetDefaultMemPool(cudaMemPool_t* memPool, int device) {
+  if (memPool == nullptr) {
+    return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+  }
+  if (device != 0) {
+    return muda::runtime::cudart::RecordError(cudaErrorInvalidDevice);
+  }
+  *memPool = reinterpret_cast<cudaMemPool_t>(0x1);
+  return cudaSuccess;
+}
+
+cudaError_t cudaMallocAsync(void** devPtr, size_t size, [[maybe_unused]] cudaStream_t hStream) {
+  return muda::runtime::cudart::RunWithInit([&](auto& ctx) {
+    return ctx.Memory().Allocate(devPtr, size, cudaMemAttachGlobal, cudaMemoryTypeDevice,
+                                 ctx.Device());
+  });
+}
+
+cudaError_t cudaFreeAsync(void* devPtr, cudaStream_t hStream) {
+  return muda::runtime::cudart::RunWithInit([&](auto& ctx) {
+    const cudaError_t sync = ctx.Streams().StreamSynchronize(hStream, ctx.DefaultQueue());
+    if (sync != cudaSuccess) {
+      return sync;
+    }
+    return ctx.Memory().Free(devPtr, ctx.Streams(), ctx.DefaultQueue());
+  });
+}
+
+cudaError_t cudaMemcpyBatchAsync(void* const* dsts, const void* const* srcs, const size_t* sizes,
+                                 size_t count,
+                                 [[maybe_unused]] const struct cudaMemcpyAttributes* attrs,
+                                 [[maybe_unused]] const size_t* attrsIdxs,
+                                 [[maybe_unused]] size_t numAttrs, cudaStream_t stream) {
+  return muda::runtime::cudart::RunWithInit([&](auto& ctx) {
+    return ctx.Transfers().MemcpyBatchAsync(dsts, srcs, sizes, count, stream, ctx.Memory(),
+                                            ctx.Streams(), ctx.DefaultQueue());
+  });
+}
+
+cudaError_t cudaStreamIsCapturing([[maybe_unused]] cudaStream_t stream,
+                                  cudaStreamCaptureStatus* pCaptureStatus) {
+  if (pCaptureStatus == nullptr) {
+    return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+  }
+  *pCaptureStatus = cudaStreamCaptureStatusNone;
+  return cudaSuccess;
+}
+
+cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks,
+                                                          [[maybe_unused]] const void* func,
+                                                          int blockSize,
+                                                          [[maybe_unused]] size_t dynamicSMemSize) {
+  if (numBlocks == nullptr || blockSize <= 0 || blockSize > 1024) {
+    return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+  }
+  *numBlocks = (1024 / blockSize > 0) ? (1024 / blockSize) : 1;
+  return cudaSuccess;
+}
+
+cudaError_t cudaOccupancyMaxPotentialBlockSize(int* minGridSize, int* blockSize,
+                                               [[maybe_unused]] const void* func,
+                                               [[maybe_unused]] size_t dynamicSMemSize,
+                                               int blockSizeLimit) {
+  if (minGridSize == nullptr || blockSize == nullptr) {
+    return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+  }
+  const int chosen = (blockSizeLimit > 0 && blockSizeLimit < 256) ? blockSizeLimit : 256;
+  *blockSize = chosen;
+  *minGridSize = 8 * (1024 / chosen);
+  return cudaSuccess;
+}
+
 cudaError_t cudaGetLastError(void) { return muda::runtime::cudart::ConsumeLastError(); }
 
 cudaError_t cudaPeekAtLastError(void) { return muda::runtime::cudart::PeekLastError(); }

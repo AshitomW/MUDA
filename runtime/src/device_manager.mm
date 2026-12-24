@@ -19,8 +19,8 @@
 namespace muda::runtime::cudart {
 namespace {
 
-constexpr int kEmulatedCudaRuntimeVersion = 12040;
-constexpr int kEmulatedCudaDriverVersion = 12040;
+constexpr int kEmulatedCudaRuntimeVersion = 13010;
+constexpr int kEmulatedCudaDriverVersion = 13010;
 constexpr int kDefaultComputeMajor = 8;
 constexpr int kDefaultComputeMinor = 0;
 constexpr int kDefaultWarpSize = 32;

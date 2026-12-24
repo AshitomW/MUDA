@@ -33,6 +33,10 @@ enum class TokenKind : std::uint16_t {
   kDirectiveExtern,
   kDirectiveFile,
   kDirectiveLoc,
+  kDirectivePragma,
+  kDirectiveAbiPreserve,
+  kDirectiveBlocksAreClusters,
+  kDirectiveMetadataSection,
 
   // Data types
   kTypePred,

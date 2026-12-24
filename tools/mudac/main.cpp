@@ -39,6 +39,7 @@ void PrintUsage(std::ostream& out) {
       << "  --muda-cache=<dir>        Use <dir> for the compiler artifact cache\n"
       << "  --muda-no-cache           Disable the compiler artifact cache\n"
       << "  --muda-fp64=<mode>        FP64 emulation policy: off (default), fast48, or ieee64\n"
+      << "  --legacy-compiler         Use deprecated manual CUDA-C++ scanner/rewriter (disabled by default)\n"
       << "  -h, --help                Show this help\n"
       << "  --version, -V             Show version\n";
 }
@@ -77,7 +78,7 @@ int main(int argc, char** argv) {
     if (argument == "--version" || argument == "-V") {
       std::cout << "mudac " << muda::kVersion << "\n"
                 << "nvcc: MUDA clean-room CUDA-to-Metal compiler driver\n"
-                << "Cuda compilation tools, release 12.2, V12.2.140\n";
+                << "Cuda compilation tools, release 13.1, V13.1.0\n";
       return 0;
     }
     if (argument == "-h" || argument == "--help") {
@@ -259,6 +260,14 @@ int main(int argc, char** argv) {
       options.optimization = muda::compiler::OptimizationLevel::kFast;
       continue;
     }
+    if (argument == "--legacy-compiler") {
+      options.frontend = muda::compiler::CompilerFrontend::kLegacy;
+      continue;
+    }
+    if (argument == "-std=metal4.0" || argument == "--metal-standard=4.0") {
+      options.metal_standard = muda::compiler::MetalStandard::kMetal40;
+      continue;
+    }
     if (argument == "-std=metal3.2" || argument == "--metal-standard=3.2") {
       options.metal_standard = muda::compiler::MetalStandard::kMetal32;
       continue;
@@ -279,7 +288,9 @@ int main(int argc, char** argv) {
     if (argument == "-gencode" || argument == "--generate-code" || argument == "-arch" ||
         argument == "--gpu-architecture" || argument == "-code" || argument == "--gpu-code" ||
         argument == "-Xptxas" || argument == "--ptxas-options" || argument == "-Xnvlink" ||
-        argument == "-cudart" || argument == "-ccbin" || argument == "--compiler-bindir") {
+        argument == "-cudart" || argument == "-ccbin" || argument == "--compiler-bindir" ||
+        argument == "--diag-suppress" || argument == "-diag-suppress" ||
+        argument == "--Ofast-compile") {
       if (index + 1 < argc) {
         ++index;
       }
@@ -292,6 +303,8 @@ int main(int argc, char** argv) {
         StartsWith(argument, "-gencode=") || StartsWith(argument, "--generate-code=") ||
         StartsWith(argument, "-Xptxas=") || StartsWith(argument, "--ptxas-options=") ||
         StartsWith(argument, "--expt-") || StartsWith(argument, "-Xcudafe") ||
+        StartsWith(argument, "--Ofast-compile=") || StartsWith(argument, "-Ofast-compile=") ||
+        StartsWith(argument, "--diag-suppress=") || argument == "-Wno-deprecated-gpu-targets" ||
         argument == "-rdc=true" || argument == "-rdc=false" || argument == "-w") {
       continue;
     }
