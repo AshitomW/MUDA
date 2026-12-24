@@ -494,10 +494,10 @@ DiagnosticCode StripDeviceAndRewriteKernels(std::string_view source,
 
 }  // namespace
 
-HostRewriteResult RewriteHostCudaToCpp(std::string_view cuda_source,
-                                       std::span<const TranslatedKernel> kernels,
-                                       std::span<const std::uint8_t> metallib_bytes,
-                                       std::string_view msl_source) {
+HostRewriteResult RewriteHostCudaToCppLegacy(std::string_view cuda_source,
+                                             std::span<const TranslatedKernel> kernels,
+                                             std::span<const std::uint8_t> metallib_bytes,
+                                             std::string_view msl_source) {
   if (kernels.empty()) {
     return {DiagnosticCode::kMissingGlobalKernel, {}};
   }

@@ -65,6 +65,7 @@ struct TranslationResult {
 
 struct TranslationOptions {
   Fp64Policy fp64_policy = Fp64Policy::kOff;
+  CompilerFrontend frontend = CompilerFrontend::kClang;
 };
 
 [[nodiscard]] TranslationResult TranslateCudaToMsl(std::string_view source,

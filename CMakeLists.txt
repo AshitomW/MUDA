@@ -8,7 +8,7 @@ project(
   MUDA
   VERSION 0.1.0
   DESCRIPTION "CUDA-to-Metal compatibility layer for Apple Silicon"
-  LANGUAGES CXX
+  LANGUAGES C CXX
 )
 
 if(NOT APPLE)
@@ -29,6 +29,8 @@ option(MUDA_BUILD_TESTS "Build MUDA tests" ON)
 option(MUDA_BUILD_SAMPLES "Expose MUDA sample sources" ON)
 option(MUDA_BUILD_BENCHMARKS "Build MUDA benchmarks" ON)
 option(MUDA_SANITIZE "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(MUDA_USE_CLANG_FRONTEND "Use Clang LibTooling CUDA-C++ frontend" ON)
+option(MUDA_ENABLE_LEGACY_COMPILER "Enable deprecated manual CUDA-C++ scanner/rewriter" OFF)
 
 add_library(muda_warnings INTERFACE)
 target_compile_options(

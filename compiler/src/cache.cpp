@@ -147,6 +147,8 @@ std::string ArtifactCache::ComputeKey(const CacheKeyInput& input) noexcept {
 
   std::uint64_t h1 = FnV1a64(input.muda_version, kBasis1);
   h1 = FnV1a64("|", h1);
+  h1 = FnV1a64(input.frontend_id, h1);
+  h1 = FnV1a64("|", h1);
   h1 = FnV1a64(input.toolchain_version, h1);
   h1 = FnV1a64("|", h1);
   h1 = FnV1a64(std_flag, h1);
@@ -166,6 +168,8 @@ std::string ArtifactCache::ComputeKey(const CacheKeyInput& input) noexcept {
   h2 = FnV1a64(opt_flag, h2);
   h2 = FnV1a64("|", h2);
   h2 = FnV1a64(input.toolchain_version, h2);
+  h2 = FnV1a64("|", h2);
+  h2 = FnV1a64(input.frontend_id, h2);
   h2 = FnV1a64("|", h2);
   h2 = FnV1a64(input.muda_version, h2);
 

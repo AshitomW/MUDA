@@ -245,6 +245,37 @@ __global__ void atomic_kernel(int* d_int, float* d_float) {
     return 1;
   }
 
+  // Test Clang frontend capabilities: using aliases & macros in kernel signatures
+  const char* clang_modern_source = R"CUDA(
+using Scalar = float;
+#define KERNEL_SCALE 2.0f
+__global__ void alias_macro_kernel(const Scalar* in, Scalar* out, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    out[i] = in[i] * KERNEL_SCALE;
+  }
+}
+)CUDA";
+  const muda::compiler::TranslationResult modern_tr =
+      muda::compiler::TranslateCudaToMsl(clang_modern_source);
+  if (!modern_tr.ok() || modern_tr.kernel.parameters.size() != 3 ||
+      modern_tr.kernel.parameters[0].metal_type() != "float") {
+    std::cerr << "Clang frontend alias/macro kernel translation failed ["
+              << modern_tr.diagnostic_id() << "]: " << modern_tr.error() << "\n";
+    return 1;
+  }
+
+  // Test deprecated legacy compiler frontend is disabled by default
+  const muda::compiler::TranslationOptions legacy_opts{
+      .frontend = muda::compiler::CompilerFrontend::kLegacy};
+  const muda::compiler::TranslationResult legacy_tr =
+      muda::compiler::TranslateCudaToMsl(source, legacy_opts);
+  if (legacy_tr.ok() ||
+      legacy_tr.code != muda::compiler::DiagnosticCode::kLegacyCompilerDisabled) {
+    std::cerr << "legacy frontend should be disabled by default (ALY-C019)\n";
+    return 1;
+  }
+
   std::cout << "translated vector_add and verified language constructs\n";
   return 0;
 }
