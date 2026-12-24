@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstring>
 #include <unordered_map>
 
 namespace muda::compiler::cubin {
@@ -180,8 +181,12 @@ std::vector<CubinKernel> ElfReader::ExtractKernels(std::span<const std::uint8_t>
     return kernels;
   }
 
-  const std::size_t sh_table_end = header->shoff + static_cast<std::size_t>(header->shnum) * header->shentsize;
-  if (sh_table_end > data.size()) {
+  std::size_t sh_table_bytes = 0;
+  if (__builtin_mul_overflow(static_cast<std::size_t>(header->shnum),
+                             static_cast<std::size_t>(header->shentsize), &sh_table_bytes)) {
+    return kernels;
+  }
+  if (header->shoff > data.size() || sh_table_bytes > data.size() - header->shoff) {
     return kernels;
   }
 
@@ -192,12 +197,25 @@ std::vector<CubinKernel> ElfReader::ExtractKernels(std::span<const std::uint8_t>
 
   const auto* strtab_hdr = reinterpret_cast<const Elf64SectionHeader*>(
       data.data() + header->shoff + static_cast<std::size_t>(header->shstrndx) * header->shentsize);
-  if (strtab_hdr->offset + strtab_hdr->size > data.size()) {
+  if (strtab_hdr->offset > data.size() || strtab_hdr->size > data.size() - strtab_hdr->offset) {
     return kernels;
   }
 
   const char* shstrtab = reinterpret_cast<const char*>(data.data() + strtab_hdr->offset);
   const std::size_t shstrtab_size = static_cast<std::size_t>(strtab_hdr->size);
+
+  auto bounded_str = [](const char* base, std::size_t table_size,
+                        std::size_t offset) noexcept -> std::string_view {
+    if (base == nullptr || offset >= table_size) {
+      return {};
+    }
+    const std::size_t max_len = table_size - offset;
+    const void* nul = std::memchr(base + offset, '\0', max_len);
+    const std::size_t len =
+        (nul != nullptr) ? static_cast<std::size_t>(static_cast<const char*>(nul) - (base + offset))
+                         : max_len;
+    return std::string_view(base + offset, len);
+  };
 
   std::vector<RawSection> sections;
   sections.reserve(header->shnum);
@@ -213,11 +231,10 @@ std::vector<CubinKernel> ElfReader::ExtractKernels(std::span<const std::uint8_t>
     sec.link = shdr->link;
     sec.info = shdr->info;
 
-    if (shdr->name_offset < shstrtab_size) {
-      sec.name = std::string_view(shstrtab + shdr->name_offset);
-    }
-    if (shdr->offset + shdr->size <= data.size()) {
-      sec.data = data.subspan(static_cast<std::size_t>(shdr->offset), static_cast<std::size_t>(shdr->size));
+    sec.name = bounded_str(shstrtab, shstrtab_size, shdr->name_offset);
+    if (shdr->offset <= data.size() && shdr->size <= data.size() - shdr->offset) {
+      sec.data = data.subspan(static_cast<std::size_t>(shdr->offset),
+                              static_cast<std::size_t>(shdr->size));
     }
     sections.push_back(sec);
   }
@@ -260,21 +277,21 @@ std::vector<CubinKernel> ElfReader::ExtractKernels(std::span<const std::uint8_t>
   // If no .text.<name> sections were found, check symbol table for STT_FUNC symbols
   if (kernels.empty()) {
     for (const RawSection& sec : sections) {
-      if (sec.type == 2 /* SHT_SYMTAB */ && sec.link < sections.size()) {
+      if (sec.type == 2 /* SHT_SYMTAB */ && sec.link < sections.size() && !sec.data.empty()) {
         const RawSection& strtab_sec = sections[sec.link];
         const char* sym_strtab = reinterpret_cast<const char*>(strtab_sec.data.data());
-        const std::size_t sym_count = sec.size / sizeof(Elf64Symbol);
+        const std::size_t sym_strtab_size = strtab_sec.data.size();
+        const std::size_t sym_count = sec.data.size() / sizeof(Elf64Symbol);
 
         for (std::size_t s = 0; s < sym_count; ++s) {
           const auto* sym = reinterpret_cast<const Elf64Symbol*>(sec.data.data() + s * sizeof(Elf64Symbol));
           const std::uint8_t sym_type = sym->info & 0x0F;
           if (sym_type == 2 /* STT_FUNC */ && sym->shndx < sections.size() && sym->size > 0) {
-            std::string_view fn_name;
-            if (sym->name_offset < strtab_sec.size) {
-              fn_name = std::string_view(sym_strtab + sym->name_offset);
-            }
+            const std::string_view fn_name =
+                bounded_str(sym_strtab, sym_strtab_size, sym->name_offset);
             const RawSection& target_sec = sections[sym->shndx];
-            if (sym->value + sym->size <= target_sec.size) {
+            if (sym->value <= target_sec.data.size() &&
+                sym->size <= target_sec.data.size() - sym->value) {
               CubinKernel k;
               k.name = std::string(fn_name);
               k.arch_sm = arch_sm;

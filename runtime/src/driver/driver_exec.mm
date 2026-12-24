@@ -137,14 +137,33 @@ CUresult cuModuleLoad(CUmodule* module, const char* fname) {
   if (module == nullptr || fname == nullptr || fname[0] == '\0') {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  std::ifstream f(fname);
+  std::ifstream f(fname, std::ios::binary | std::ios::ate);
   if (!f.is_open()) {
     return CUDA_ERROR_FILE_NOT_FOUND;
   }
-  std::stringstream ss;
-  ss << f.rdbuf();
-  const std::string content = ss.str();
-  return cuModuleLoadData(module, content.c_str());
+  const std::streamoff file_size = f.tellg();
+  if (file_size <= 0) {
+    return CUDA_ERROR_INVALID_IMAGE;
+  }
+  f.seekg(0, std::ios::beg);
+  std::vector<std::uint8_t> content(static_cast<std::size_t>(file_size));
+  if (!f.read(reinterpret_cast<char*>(content.data()), file_size)) {
+    return CUDA_ERROR_FILE_NOT_FOUND;
+  }
+  muda::runtime::driver::EnsureContext();
+  auto& rt = muda::runtime::cudart::RuntimeContext::Instance();
+  const std::span<const std::uint8_t> span(content.data(), content.size());
+  if (muda::compiler::cubin::IsFatbinary(span) || muda::compiler::cubin::IsElfCubin(span)) {
+    return muda::runtime::driver::ModuleManager::LoadCubin(span, module, rt.Device(),
+                                                           rt.Launcher());
+  }
+  if (content.size() >= 4 && std::memcmp(content.data(), "MTLB", 4) == 0) {
+    return muda::runtime::driver::ModuleManager::LoadMetallibData(
+        content.data(), content.size(), module, rt.Device(), rt.Launcher());
+  }
+  content.push_back('\0');
+  return muda::runtime::driver::ModuleManager::LoadPtx(
+      reinterpret_cast<const char*>(content.data()), module, rt.Device(), rt.Launcher());
 }
 
 CUresult cuModuleLoadData(CUmodule* module, const void* image) {
@@ -163,6 +182,13 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
         rt.Launcher());
   }
 
+  // Only pass to LoadMetallibData when header magic is "MTLB"
+  if (std::memcmp(bytes, "MTLB", 4) == 0) {
+    // Reject unsized raw MTLB without known length rather than over-reading arbitrary buffers.
+    return muda::runtime::driver::ModuleManager::LoadMetallibData(image, 4096, module, rt.Device(),
+                                                                  rt.Launcher());
+  }
+
   const char* str = static_cast<const char*>(image);
   // Check if image is a null-terminated PTX string
   if (std::strstr(str, ".version") != nullptr || std::strstr(str, ".target") != nullptr ||
@@ -170,9 +196,7 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
     return muda::runtime::driver::ModuleManager::LoadPtx(str, module, rt.Device(), rt.Launcher());
   }
 
-  // Treat as binary metallib data
-  return muda::runtime::driver::ModuleManager::LoadMetallibData(image, 4096, module, rt.Device(),
-                                                                rt.Launcher());
+  return CUDA_ERROR_INVALID_IMAGE;
 }
 
 CUresult cuModuleLoadDataEx(CUmodule* module, const void* image,
@@ -383,27 +407,45 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDi
   std::vector<void*> heap_extra_args;
 
   if (launch_args == nullptr && extra != nullptr) {
-    // Unpack extra configuration array
-    for (std::size_t i = 0; extra[i] != CU_LAUNCH_PARAM_END; ++i) {
-      if (extra[i] == CU_LAUNCH_PARAM_BUFFER_POINTER) {
-        char* packed_buf = static_cast<char*>(extra[i + 1]);
-        std::size_t offset = 0;
-        const std::size_t param_count = f->params.size();
-        if (param_count <= inline_extra_args.size()) {
-          for (std::size_t p = 0; p < param_count; ++p) {
-            inline_extra_args[p] = reinterpret_cast<void*>(packed_buf + offset);
-            offset += f->params[p].size;
-          }
-          launch_args = inline_extra_args.data();
-        } else {
-          heap_extra_args.reserve(param_count);
-          for (const mudaKernelParamDesc& desc : f->params) {
-            heap_extra_args.push_back(reinterpret_cast<void*>(packed_buf + offset));
-            offset += desc.size;
-          }
-          launch_args = heap_extra_args.data();
+    char* packed_buf = nullptr;
+    std::size_t packed_size = 0;
+    bool has_packed_size = false;
+    for (std::size_t i = 0; extra[i] != CU_LAUNCH_PARAM_END;) {
+      void* tag = extra[i];
+      void* val = extra[i + 1];
+      if (tag == CU_LAUNCH_PARAM_BUFFER_POINTER) {
+        packed_buf = static_cast<char*>(val);
+      } else if (tag == CU_LAUNCH_PARAM_BUFFER_SIZE && val != nullptr) {
+        packed_size = *static_cast<const std::size_t*>(val);
+        has_packed_size = true;
+      }
+      i += 2;
+    }
+    if (packed_buf != nullptr) {
+      std::size_t total_param_bytes = 0;
+      for (const mudaKernelParamDesc& desc : f->params) {
+        if (__builtin_add_overflow(total_param_bytes, desc.size, &total_param_bytes)) {
+          return CUDA_ERROR_INVALID_VALUE;
         }
-        break;
+      }
+      if (has_packed_size && total_param_bytes > packed_size) {
+        return CUDA_ERROR_INVALID_VALUE;
+      }
+      std::size_t offset = 0;
+      const std::size_t param_count = f->params.size();
+      if (param_count <= inline_extra_args.size()) {
+        for (std::size_t p = 0; p < param_count; ++p) {
+          inline_extra_args[p] = reinterpret_cast<void*>(packed_buf + offset);
+          offset += f->params[p].size;
+        }
+        launch_args = inline_extra_args.data();
+      } else {
+        heap_extra_args.reserve(param_count);
+        for (const mudaKernelParamDesc& desc : f->params) {
+          heap_extra_args.push_back(reinterpret_cast<void*>(packed_buf + offset));
+          offset += desc.size;
+        }
+        launch_args = heap_extra_args.data();
       }
     }
   }

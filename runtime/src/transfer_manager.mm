@@ -304,8 +304,16 @@ cudaError_t TransferManager::Memcpy2DAsync(void* dst, std::size_t dpitch, const 
     return RecordError(cudaErrorInvalidMemcpyDirection);
   }
 
-  const std::size_t dst_span = dpitch * (height - 1) + width;
-  const std::size_t src_span = spitch * (height - 1) + width;
+  std::size_t dst_pitch_span = 0;
+  std::size_t dst_span = 0;
+  std::size_t src_pitch_span = 0;
+  std::size_t src_span = 0;
+  if (__builtin_mul_overflow(dpitch, height - 1, &dst_pitch_span) ||
+      __builtin_add_overflow(dst_pitch_span, width, &dst_span) ||
+      __builtin_mul_overflow(spitch, height - 1, &src_pitch_span) ||
+      __builtin_add_overflow(src_pitch_span, width, &src_span)) {
+    return RecordError(cudaErrorInvalidValue);
+  }
   const DeviceAddress dst_addr = DeviceAddress::FromPointer(dst);
   const DeviceAddress src_addr = DeviceAddress::FromPointer(src);
   LightweightEndpoint dst_ep;
@@ -434,7 +442,12 @@ cudaError_t TransferManager::Memset2D(void* dev_ptr, std::size_t pitch, int valu
   if (width == 0 || height == 0) {
     return cudaSuccess;
   }
-  const std::size_t total_span = pitch * (height - 1) + width;
+  std::size_t pitch_span = 0;
+  std::size_t total_span = 0;
+  if (__builtin_mul_overflow(pitch, height - 1, &pitch_span) ||
+      __builtin_add_overflow(pitch_span, width, &total_span)) {
+    return RecordError(cudaErrorInvalidValue);
+  }
   const DeviceAddress addr = DeviceAddress::FromPointer(dev_ptr);
   if (!memory.ValidateRange(addr, total_span)) {
     return RecordError(cudaErrorInvalidValue);

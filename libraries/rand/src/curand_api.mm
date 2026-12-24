@@ -289,7 +289,17 @@ curandStatus_t curandGenerateUniformDouble(curandGenerator_t generator, double* 
     return CURAND_STATUS_NOT_INITIALIZED;
   }
   if (ctx->target == GeneratorTarget::kGpu) {
-    (void)LibraryExecutor::Instance().SynchronizeStream(ctx->stream);
+    auto& exec = LibraryExecutor::Instance();
+    ResolvedBuffer dev_buf;
+    if (!exec.ResolveDeviceBuffer(outputPtr, num * sizeof(double), &dev_buf)) {
+      return CURAND_STATUS_ALLOCATION_FAILED;
+    }
+    cudaStream_t stream = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(ctx->mutex);
+      stream = ctx->stream;
+    }
+    (void)exec.SynchronizeStream(stream);
   }
   return GenerateHostUniformDouble(*ctx, outputPtr, num);
 }
@@ -355,7 +365,17 @@ curandStatus_t curandGenerateNormalDouble(curandGenerator_t generator, double* o
     return CURAND_STATUS_NOT_INITIALIZED;
   }
   if (ctx->target == GeneratorTarget::kGpu) {
-    (void)LibraryExecutor::Instance().SynchronizeStream(ctx->stream);
+    auto& exec = LibraryExecutor::Instance();
+    ResolvedBuffer dev_buf;
+    if (!exec.ResolveDeviceBuffer(outputPtr, n * sizeof(double), &dev_buf)) {
+      return CURAND_STATUS_ALLOCATION_FAILED;
+    }
+    cudaStream_t stream = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(ctx->mutex);
+      stream = ctx->stream;
+    }
+    (void)exec.SynchronizeStream(stream);
   }
   return GenerateHostNormalDouble(*ctx, outputPtr, n, mean, stddev);
 }

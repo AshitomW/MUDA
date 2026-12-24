@@ -78,12 +78,12 @@ std::vector<FatbinPayload> FatbinParser::Parse(std::span<const std::uint8_t> dat
       // Entry record in 64-bit fatbinary
       const std::uint16_t entry_kind = ReadU16(data.data() + offset);
       const std::uint16_t entry_hdr_size = ReadU16(data.data() + offset + 2);
-      if (entry_hdr_size < 16 || offset + entry_hdr_size > limit) {
+      if (entry_hdr_size < 16 || entry_hdr_size > limit - offset) {
         break;
       }
 
       const std::uint64_t payload_size = ReadU64(data.data() + offset + 8);
-      if (offset + entry_hdr_size + payload_size > limit) {
+      if (payload_size > limit - (offset + entry_hdr_size)) {
         break;
       }
 
@@ -131,11 +131,11 @@ std::vector<FatbinPayload> FatbinParser::Parse(std::span<const std::uint8_t> dat
     while (offset + 12 <= limit) {
       const std::uint16_t entry_kind = ReadU16(data.data() + offset);
       const std::uint16_t entry_hdr_size = ReadU16(data.data() + offset + 2);
-      if (entry_hdr_size < 12 || offset + entry_hdr_size > limit) {
+      if (entry_hdr_size < 12 || entry_hdr_size > limit - offset) {
         break;
       }
       const std::uint32_t payload_size = ReadU32(data.data() + offset + 4);
-      if (offset + entry_hdr_size + payload_size > limit) {
+      if (payload_size > limit - (offset + entry_hdr_size)) {
         break;
       }
 

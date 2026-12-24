@@ -24,29 +24,10 @@ bool IsElfCubin(std::span<const std::uint8_t> data) noexcept {
   return ElfReader::IsCudaCubin(data);
 }
 
-TranslationResult TranslateCubinOrFatbinToMsl(std::span<const std::uint8_t> data,
-                                             const TranslationOptions& options) {
+namespace {
+
+TranslationResult TranslateElfCubinToMsl(std::span<const std::uint8_t> data) {
   TranslationResult result;
-
-  // 1. Check if the buffer is a Fatbinary container
-  if (IsFatbinary(data)) {
-    // Attempt to extract embedded PTX first (highest ROI, exact semantic fidelity)
-    auto ptx_payload = FatbinParser::ExtractBestPtx(data);
-    if (ptx_payload.has_value() && !ptx_payload->text.empty()) {
-      return ptx::TranslatePtxToMsl(ptx_payload->text, options);
-    }
-
-    // Otherwise extract the best CUBIN from the fatbin
-    auto cubin_payload = FatbinParser::ExtractBestCubin(data);
-    if (cubin_payload.has_value() && !cubin_payload->raw_bytes.empty()) {
-      return TranslateCubinOrFatbinToMsl(cubin_payload->raw_bytes, options);
-    }
-
-    result.code = DiagnosticCode::kMissingGlobalKernel;
-    return result;
-  }
-
-  // 2. Check if the buffer is a direct ELF CUBIN
   if (!IsElfCubin(data)) {
     result.code = DiagnosticCode::kMissingGlobalKernel;
     return result;
@@ -95,8 +76,35 @@ TranslationResult TranslateCubinOrFatbinToMsl(std::span<const std::uint8_t> data
     result.msl = full_msl;
     result.code = DiagnosticCode::kOk;
   }
-
   return result;
+}
+
+}  // namespace
+
+TranslationResult TranslateCubinOrFatbinToMsl(std::span<const std::uint8_t> data,
+                                             const TranslationOptions& options) {
+  TranslationResult result;
+
+  // 1. Check if the buffer is a Fatbinary container
+  if (IsFatbinary(data)) {
+    // Attempt to extract embedded PTX first (highest ROI, exact semantic fidelity)
+    auto ptx_payload = FatbinParser::ExtractBestPtx(data);
+    if (ptx_payload.has_value() && !ptx_payload->text.empty()) {
+      return ptx::TranslatePtxToMsl(ptx_payload->text, options);
+    }
+
+    // Otherwise extract the best ELF CUBIN (non-recursive so nested fatbins cannot overflow stack)
+    auto cubin_payload = FatbinParser::ExtractBestCubin(data);
+    if (cubin_payload.has_value() && !cubin_payload->raw_bytes.empty()) {
+      return TranslateElfCubinToMsl(cubin_payload->raw_bytes);
+    }
+
+    result.code = DiagnosticCode::kMissingGlobalKernel;
+    return result;
+  }
+
+  // 2. Direct ELF CUBIN
+  return TranslateElfCubinToMsl(data);
 }
 
 }  // namespace muda::compiler::cubin

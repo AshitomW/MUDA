@@ -616,8 +616,6 @@ ParseResult Parser::ParseProgram() {
       // Track operands
       if ((current_state == 60 || current_state == 61) && !lookahead.text.starts_with(".") &&
           !IsType(lookahead.kind) && !IsDirective(lookahead.kind) &&
-          !lookahead.text.starts_with(".") && !IsType(lookahead.kind) &&
-          !IsDirective(lookahead.kind) &&
           (lookahead.kind == TokenKind::kRegister || IsSpecialRegister(lookahead.kind) ||
            lookahead.kind == TokenKind::kIdentifier ||
            lookahead.kind == TokenKind::kIntegerLiteral ||
@@ -629,14 +627,16 @@ ParseResult Parser::ParseProgram() {
         } else if (lookahead.kind == TokenKind::kIntegerLiteral) {
           std::int64_t val = 0;
           if (lookahead.text.starts_with("0x") || lookahead.text.starts_with("0X")) {
-            val = std::strtoll(lookahead.text.data(), nullptr, 16);
+            const std::string_view hex = lookahead.text.substr(2);
+            (void)std::from_chars(hex.data(), hex.data() + hex.size(), val, 16);
           } else {
             (void)std::from_chars(lookahead.text.data(),
                                   lookahead.text.data() + lookahead.text.size(), val);
           }
           current_inst.operands.push_back(Operand::MakeImmediateInt(val));
         } else if (lookahead.kind == TokenKind::kFloatLiteral) {
-          const double val = std::strtod(lookahead.text.data(), nullptr);
+          const std::string tmp(lookahead.text);
+          const double val = std::strtod(tmp.c_str(), nullptr);
           current_inst.operands.push_back(Operand::MakeImmediateFloat(val));
         } else if (lookahead.kind == TokenKind::kIdentifier) {
           current_inst.operands.push_back(Operand::MakeLabel(lookahead.text));
@@ -689,6 +689,9 @@ ParseResult Parser::ParseProgram() {
           }
         }
 
+        if (state_stack_.empty()) {
+          state_stack_.push_back(0);
+        }
         const StateId goto_state = QueryGoto(state_stack_.back(), TokenKind::kUnknown);
         state_stack_.push_back(goto_state);
       }

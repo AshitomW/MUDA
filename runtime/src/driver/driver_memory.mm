@@ -445,7 +445,10 @@ CUresult cuMemsetD16(CUdeviceptr dstDevice, unsigned short us, size_t N) {
     return CUDA_ERROR_INVALID_VALUE;
   auto& rt = muda::runtime::cudart::RuntimeContext::Instance();
   void* dst = reinterpret_cast<void*>(static_cast<uintptr_t>(dstDevice));
-  const std::size_t bytes = N * sizeof(unsigned short);
+  std::size_t bytes = 0;
+  if (__builtin_mul_overflow(N, sizeof(unsigned short), &bytes)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
   if (!rt.Memory().ValidateRange(muda::runtime::cudart::DeviceAddress::FromPointer(dst), bytes)) {
     return CUDA_ERROR_INVALID_VALUE;
   }

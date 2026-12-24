@@ -6,6 +6,7 @@
 
 #include "nvrtc.h"
 
+#include <cctype>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -25,7 +26,7 @@ struct NvrtcProgramState {
   std::mutex mutex;
   std::string name;
   std::string source;
-  std::unordered_map<std::string, std::string> virtual_headers;
+  std::vector<std::pair<std::string, std::string>> virtual_headers;
   std::unordered_map<std::string, std::string> lowered_names;
   std::string log;
   std::string emitted_ptx;
@@ -42,8 +43,8 @@ NvrtcHandleTable& ProgramTable() {
   return table;
 }
 
-std::string InlineVirtualHeaders(std::string_view src,
-                                 const std::unordered_map<std::string, std::string>& headers) {
+std::string InlineVirtualHeaders(
+    std::string_view src, const std::vector<std::pair<std::string, std::string>>& headers) {
   if (headers.empty()) {
     return std::string(src);
   }
@@ -161,7 +162,7 @@ nvrtcResult nvrtcCreateProgram(nvrtcProgram* prog, const char* src, const char* 
     if (headers[i] == nullptr || includeNames[i] == nullptr) {
       return NVRTC_ERROR_INVALID_INPUT;
     }
-    state->virtual_headers[includeNames[i]] = headers[i];
+    state->virtual_headers.emplace_back(includeNames[i], headers[i]);
   }
 
   *prog = ProgramTable().Insert<nvrtcProgram>(std::move(state));
@@ -214,11 +215,28 @@ nvrtcResult nvrtcCompileProgram(nvrtcProgram prog, int numOptions, const char* c
     }
     if (opt.starts_with("-D") && opt.size() > 2) {
       const std::string_view def = opt.substr(2);
+      if (def.find('\n') != std::string_view::npos || def.find('\r') != std::string_view::npos) {
+        return NVRTC_ERROR_INVALID_OPTION;
+      }
       const std::size_t eq = def.find('=');
+      const std::string_view macro_name =
+          (eq == std::string_view::npos) ? def : def.substr(0, eq);
+      if (macro_name.empty()) {
+        return NVRTC_ERROR_INVALID_OPTION;
+      }
+      const char first = macro_name.front();
+      if (!(std::isalpha(static_cast<unsigned char>(first)) != 0 || first == '_')) {
+        return NVRTC_ERROR_INVALID_OPTION;
+      }
+      for (const char ch : macro_name) {
+        if (!(std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_')) {
+          return NVRTC_ERROR_INVALID_OPTION;
+        }
+      }
       if (eq == std::string_view::npos) {
-        macro_preamble += "#define " + std::string(def) + " 1\n";
+        macro_preamble += "#define " + std::string(macro_name) + " 1\n";
       } else {
-        macro_preamble += "#define " + std::string(def.substr(0, eq)) + " " +
+        macro_preamble += "#define " + std::string(macro_name) + " " +
                           std::string(def.substr(eq + 1)) + "\n";
       }
     }
