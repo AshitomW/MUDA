@@ -17,8 +17,6 @@
 namespace muda::runtime::cudart {
 namespace {
 
-constexpr std::size_t kMaxBatchDispatches = 256;
-
 [[nodiscard]] bool IsEndpointRangeValid(const LightweightEndpoint& ep, DeviceAddress addr,
                                         std::size_t count) noexcept {
   if (!ep.found || addr.value < ep.base_address.value) {
@@ -97,6 +95,8 @@ cudaError_t WithBatchedBlitEncoder(id<MTLCommandQueue> queue, StreamState* strea
                                                            : streams->DefaultActiveDispatches();
       EncoderHazardState& enc_state =
           (stream_state != nullptr) ? stream_state->encoder_state : streams->DefaultEncoderState();
+
+      streams->EnsureMetal4OrderedBeforeMetal3Locked(stream_state);
 
       if (active_enc != nil) {
         [active_enc endEncoding];
@@ -405,7 +405,7 @@ cudaError_t TransferManager::MemsetAsync(void* dev_ptr, int value, std::size_t c
   }
 
   const DeviceAddress addr = DeviceAddress::FromPointer(dev_ptr);
-  __unsafe_unretained id<MTLBuffer> buf = nil;
+  id<MTLBuffer> buf = nil;
   std::size_t offset = 0;
   std::size_t alloc_size = 0;
   if (!memory.ResolveEndpointFast(addr, &buf, &offset, &alloc_size) || count > (alloc_size - offset)) {

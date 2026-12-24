@@ -315,8 +315,11 @@ cudaError_t cudaDeviceGetDefaultMemPool(cudaMemPool_t* memPool, int device) {
   return cudaSuccess;
 }
 
-cudaError_t cudaMallocAsync(void** devPtr, size_t size, [[maybe_unused]] cudaStream_t hStream) {
+cudaError_t cudaMallocAsync(void** devPtr, size_t size, cudaStream_t hStream) {
   return muda::runtime::cudart::RunWithInit([&](auto& ctx) {
+    if (hStream != nullptr && ctx.Streams().Lookup(hStream) == nullptr) {
+      return muda::runtime::cudart::RecordError(cudaErrorInvalidResourceHandle);
+    }
     return ctx.Memory().Allocate(devPtr, size, cudaMemAttachGlobal, cudaMemoryTypeDevice,
                                  ctx.Device());
   });

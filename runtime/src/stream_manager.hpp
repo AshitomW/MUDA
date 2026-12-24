@@ -46,6 +46,9 @@ class StreamManager {
 
   void FlushStreamLocked(StreamState* stream) noexcept;
   void FlushDefaultStreamLocked() noexcept;
+  void EnsureMetal4OrderedBeforeMetal3Locked(StreamState* stream_state) noexcept;
+  void WaitForMetal4EventLocked(StreamState* stream_state, id<MTLSharedEvent> event,
+                                std::uint64_t ticket) noexcept;
   bool TryRecordMetal4EventLocked(StreamState* stream_state, id<MTLSharedEvent> event,
                                   std::uint64_t ticket,
                                   std::weak_ptr<EventState> weak_event = {}) noexcept;
@@ -104,6 +107,7 @@ class StreamManager {
   HandleTable<StreamState, HandleKind::kStream> streams_;
   std::atomic<std::size_t> active_stream_count_{0};
   std::atomic<std::uint64_t> default_pending_commands_{0};
+  std::atomic<std::uint64_t> default_mtl3_pending_commands_{0};
   std::atomic<std::size_t> default_active_dispatches_{0};
   std::atomic<cudaError_t> async_error_{cudaSuccess};
   id<MTLCommandBuffer> default_last_command_buffer_ = nil;

@@ -59,7 +59,7 @@ bool LibraryExecutor::ResolveDeviceBuffer(const void* ptr, std::size_t min_bytes
     return false;
   }
   auto& ctx = runtime::cudart::RuntimeContext::Instance();
-  __unsafe_unretained id<MTLBuffer> buf = nil;
+  id<MTLBuffer> buf = nil;
   std::size_t offset = 0;
   std::size_t size = 0;
   const auto addr = runtime::cudart::DeviceAddress::FromPointer(ptr);
@@ -303,6 +303,7 @@ cudaError_t LibraryExecutor::EncodeCommandBuffer(
     std::size_t& active_disp = (stream_state != nullptr) ? stream_state->active_dispatches
                                                          : streams.DefaultActiveDispatches();
 
+    streams.EnsureMetal4OrderedBeforeMetal3Locked(stream_state.get());
     streams.EndActiveEncodersLocked(stream_state.get());
 
     if (active_cmd == nil) {

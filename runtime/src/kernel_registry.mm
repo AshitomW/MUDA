@@ -48,6 +48,12 @@ void KernelRegistry::Insert(const void* host_func, std::span<const mudaKernelPar
   epoch_.fetch_add(1, std::memory_order_release);
 }
 
+void KernelRegistry::Remove(const void* host_func) noexcept {
+  if (kernels_.erase(host_func) > 0) {
+    epoch_.fetch_add(1, std::memory_order_release);
+  }
+}
+
 const RegisteredKernel* KernelRegistry::Find(const void* host_func) const noexcept {
   auto it = kernels_.find(host_func);
   if (it == kernels_.end()) {

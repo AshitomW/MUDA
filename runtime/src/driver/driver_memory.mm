@@ -494,8 +494,14 @@ CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUst
   if (dstDevice == 0)
     return CUDA_ERROR_INVALID_VALUE;
   auto& rt = muda::runtime::cudart::RuntimeContext::Instance();
+  if (hStream != nullptr && rt.Streams().Lookup(hStream) == nullptr) {
+    return CUDA_ERROR_INVALID_HANDLE;
+  }
   void* dst = reinterpret_cast<void*>(static_cast<uintptr_t>(dstDevice));
-  const std::size_t bytes = N * sizeof(unsigned int);
+  std::size_t bytes = 0;
+  if (__builtin_mul_overflow(N, sizeof(unsigned int), &bytes)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
   if (!rt.Memory().ValidateRange(muda::runtime::cudart::DeviceAddress::FromPointer(dst), bytes)) {
     return CUDA_ERROR_INVALID_VALUE;
   }

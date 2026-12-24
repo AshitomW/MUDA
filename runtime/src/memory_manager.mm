@@ -41,7 +41,11 @@ cudaError_t MemoryManager::Allocate(void** dev_ptr, std::size_t size, unsigned i
       return RecordError(cudaErrorMemoryAllocation);
     }
     std::size_t allocated_capacity = 0;
-    id<MTLBuffer> buffer = buffer_pool_.Acquire(size, device, &allocated_capacity);
+    std::vector<id<MTLBuffer>> evicted;
+    id<MTLBuffer> buffer = buffer_pool_.Acquire(size, device, &allocated_capacity, &evicted);
+    if (!evicted.empty()) {
+      UnregisterBuffersResidency(evicted);
+    }
     if (buffer == nil || buffer.contents == nullptr) {
       return RecordError(cudaErrorMemoryAllocation);
     }
@@ -113,7 +117,9 @@ cudaError_t MemoryManager::Free(void* dev_ptr, StreamManager& streams,
     if (sync_status != cudaSuccess) {
       return sync_status;
     }
-    buffer_pool_.Release(removed->buffer, removed->capacity);
+    if (!buffer_pool_.Release(removed->buffer, removed->capacity)) {
+      UnregisterBufferResidency(removed->buffer);
+    }
     removed.reset();
   }
   return cudaSuccess;
@@ -176,18 +182,17 @@ bool MemoryManager::ResolveBuffer(DeviceAddress addr, id<MTLBuffer> __strong* ou
   return true;
 }
 
-bool MemoryManager::ResolveBufferFast(DeviceAddress addr,
-                                      __unsafe_unretained id<MTLBuffer>* out_buffer,
+bool MemoryManager::ResolveBufferFast(DeviceAddress addr, id<MTLBuffer> __strong* out_buffer,
                                       std::size_t* out_offset) const noexcept {
   std::size_t unused_size = 0;
   return ResolveEndpointFast(addr, out_buffer, out_offset, &unused_size);
 }
 
-bool MemoryManager::ResolveEndpointFast(DeviceAddress addr,
-                                        __unsafe_unretained id<MTLBuffer>* out_buffer,
+bool MemoryManager::ResolveEndpointFast(DeviceAddress addr, id<MTLBuffer> __strong* out_buffer,
                                         std::size_t* out_offset,
                                         std::size_t* out_size) const noexcept {
-  // Fast lock-free path if AllocationTable's thread-local MRU cache matches current epoch
+  // Hold shared_lock while reading MRU and retaining strong MTLBuffer reference to avoid UAF.
+  std::shared_lock<std::shared_mutex> lock(mutex_);
   AllocationMruHit mru_hit;
   if (allocations_.FindContainingMruOnly(addr, &mru_hit)) {
     const std::size_t off = static_cast<std::size_t>(addr.value - mru_hit.base_address.value);
@@ -200,7 +205,6 @@ bool MemoryManager::ResolveEndpointFast(DeviceAddress addr,
     return true;
   }
 
-  std::shared_lock<std::shared_mutex> lock(mutex_);
   const AllocationRecord* record = allocations_.FindContaining(addr);
   if (record == nullptr || (addr.value - record->base_address.value) >= record->size) {
     return false;
@@ -308,6 +312,42 @@ void MemoryManager::RegisterBufferResidency(id<MTLBuffer> buffer) noexcept {
     std::lock_guard<std::mutex> lock(residency_mutex_);
     if (residency_set_ != nil && ![residency_set_ containsAllocation:buffer]) {
       [residency_set_ addAllocation:buffer];
+      [residency_set_ commit];
+    }
+  }
+}
+
+void MemoryManager::UnregisterBufferResidency(id<MTLBuffer> buffer) noexcept {
+  if (buffer == nil) {
+    return;
+  }
+  if (@available(macOS 15.0, *)) {
+    std::lock_guard<std::mutex> lock(residency_mutex_);
+    if (residency_set_ != nil && [residency_set_ containsAllocation:buffer]) {
+      [residency_set_ removeAllocation:buffer];
+      [residency_set_ commit];
+    }
+  }
+}
+
+void MemoryManager::UnregisterBuffersResidency(
+    const std::vector<id<MTLBuffer>>& buffers) noexcept {
+  if (buffers.empty()) {
+    return;
+  }
+  if (@available(macOS 15.0, *)) {
+    std::lock_guard<std::mutex> lock(residency_mutex_);
+    if (residency_set_ == nil) {
+      return;
+    }
+    bool changed = false;
+    for (id<MTLBuffer> buf : buffers) {
+      if (buf != nil && [residency_set_ containsAllocation:buf]) {
+        [residency_set_ removeAllocation:buf];
+        changed = true;
+      }
+    }
+    if (changed) {
       [residency_set_ commit];
     }
   }

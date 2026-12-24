@@ -19,10 +19,11 @@ namespace muda::runtime::cudart {
 
 inline constexpr std::size_t kMaxEncoderBufferSlots = 31;
 inline constexpr std::size_t kMaxDirtyBuffers = kMaxEncoderBufferSlots;
+inline constexpr std::size_t kMaxBatchDispatches = 256;
 
 struct ComputeDispatchArg {
   bool is_buffer = false;
-  __unsafe_unretained id<MTLBuffer> buffer = nil;
+  id<MTLBuffer> buffer = nil;
   std::size_t offset = 0;
   const void* bytes = nullptr;
   std::size_t size = 0;
@@ -136,6 +137,7 @@ struct StreamState {
   std::size_t active_dispatches = 0;
   EncoderHazardState encoder_state{};
   std::atomic<std::uint64_t> pending_commands{0};
+  std::atomic<std::uint64_t> mtl3_pending_commands{0};
   Metal4StreamState metal4{};
 };
 

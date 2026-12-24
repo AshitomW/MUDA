@@ -78,7 +78,8 @@ std::size_t BufferPool::BinIndexForCapacity(std::size_t capacity) noexcept {
 }
 
 id<MTLBuffer> BufferPool::Acquire(std::size_t size, id<MTLDevice> device,
-                                  std::size_t* out_capacity) noexcept {
+                                  std::size_t* out_capacity,
+                                  std::vector<id<MTLBuffer>>* evicted) noexcept {
   if (device == nil || out_capacity == nullptr || size == 0) {
     return nil;
   }
@@ -112,7 +113,7 @@ id<MTLBuffer> BufferPool::Acquire(std::size_t size, id<MTLDevice> device,
                                                  options:MTLResourceStorageModeShared];
   if (new_buffer == nil) {
     // Under memory pressure: purge cached buffers and attempt allocation once more.
-    Purge();
+    Purge(evicted);
     new_buffer = [device newBufferWithLength:target_capacity
                                      options:MTLResourceStorageModeShared];
   }
@@ -121,34 +122,38 @@ id<MTLBuffer> BufferPool::Acquire(std::size_t size, id<MTLDevice> device,
   return new_buffer;
 }
 
-void BufferPool::Release(id<MTLBuffer> buffer, std::size_t capacity) noexcept {
+bool BufferPool::Release(id<MTLBuffer> buffer, std::size_t capacity) noexcept {
   if (buffer == nil || !enabled_ || capacity < kBufferPoolMinBinSize ||
       capacity > kBufferPoolMaxBinSize) {
-    return;
+    return false;
   }
   if (!std::has_single_bit(capacity)) {
-    return;
+    return false;
   }
 
   const std::size_t bin_idx = BinIndexForCapacity(capacity);
 
   std::lock_guard<std::mutex> lock(bins_[bin_idx].mutex);
   if (bins_[bin_idx].free_buffers.size() >= kBufferPoolMaxBuffersPerBin) {
-    return;
+    return false;
   }
   const std::size_t current_cached = total_cached_bytes_.load(std::memory_order_relaxed);
   if (current_cached + capacity > max_total_bytes_) {
-    return;
+    return false;
   }
 
   bins_[bin_idx].free_buffers.push_back(buffer);
   total_cached_bytes_.fetch_add(capacity, std::memory_order_relaxed);
+  return true;
 }
 
-void BufferPool::Purge() noexcept {
+void BufferPool::Purge(std::vector<id<MTLBuffer>>* evicted) noexcept {
   for (auto& bin : bins_) {
     std::lock_guard<std::mutex> lock(bin.mutex);
     const std::size_t freed = bin.free_buffers.size() * bin.capacity;
+    if (evicted != nullptr && !bin.free_buffers.empty()) {
+      evicted->insert(evicted->end(), bin.free_buffers.begin(), bin.free_buffers.end());
+    }
     bin.free_buffers.clear();
     if (freed > 0) {
       total_cached_bytes_.fetch_sub(freed, std::memory_order_relaxed);

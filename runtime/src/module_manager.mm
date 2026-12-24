@@ -20,6 +20,7 @@
 #include "cuda.h"
 #include "launch_engine.hpp"
 #include "muda/compiler/cubin/cubin_translator.hpp"
+#include "runtime_context.hpp"
 #include "muda/compiler/ptx/ptx_to_mmir.hpp"
 #include "muda/compiler/translator.hpp"
 #include "muda/runtime/driver_types.hpp"
@@ -408,6 +409,11 @@ CUresult ModuleManager::GetFunction(CUfunction* hfunc, CUmodule hmod, const char
 CUresult ModuleManager::Unload(CUmodule hmod) noexcept {
   if (hmod == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
+  }
+  auto& rt = cudart::RuntimeContext::Instance();
+  (void)rt.Streams().SynchronizeDevice(rt.DefaultQueue());
+  for (const auto& fn : hmod->functions) {
+    rt.Launcher().UnregisterKernel(fn.get());
   }
   delete hmod;
   return CUDA_SUCCESS;

@@ -39,7 +39,7 @@ struct ResolvedEndpoint {
 };
 
 struct LightweightEndpoint {
-  __unsafe_unretained id<MTLBuffer> buffer = nil;
+  id<MTLBuffer> buffer = nil;
   DeviceAddress base_address{0};
   std::size_t size = 0;
   std::size_t offset = 0;
@@ -72,11 +72,9 @@ class MemoryManager {
 
   [[nodiscard]] bool ResolveBuffer(DeviceAddress addr, id<MTLBuffer> __strong* out_buffer,
                                    std::size_t* out_offset) const noexcept;
-  [[nodiscard]] bool ResolveBufferFast(DeviceAddress addr,
-                                       __unsafe_unretained id<MTLBuffer>* out_buffer,
+  [[nodiscard]] bool ResolveBufferFast(DeviceAddress addr, id<MTLBuffer> __strong* out_buffer,
                                        std::size_t* out_offset) const noexcept;
-  [[nodiscard]] bool ResolveEndpointFast(DeviceAddress addr,
-                                         __unsafe_unretained id<MTLBuffer>* out_buffer,
+  [[nodiscard]] bool ResolveEndpointFast(DeviceAddress addr, id<MTLBuffer> __strong* out_buffer,
                                          std::size_t* out_offset,
                                          std::size_t* out_size) const noexcept;
   [[nodiscard]] bool ResolveEndpoint(DeviceAddress addr,
@@ -94,6 +92,8 @@ class MemoryManager {
 
   void EnsureResidencySet(id<MTLDevice> device) noexcept;
   void RegisterBufferResidency(id<MTLBuffer> buffer) noexcept;
+  void UnregisterBufferResidency(id<MTLBuffer> buffer) noexcept;
+  void UnregisterBuffersResidency(const std::vector<id<MTLBuffer>>& buffers) noexcept;
   void AttachResidencySetToQueue(id<MTLCommandQueue> queue) noexcept;
   [[nodiscard]] id<MTLResidencySet> ResidencySet() const noexcept API_AVAILABLE(macos(15.0));
 

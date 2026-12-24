@@ -285,6 +285,14 @@ cudaError_t LaunchEngine::RegisterKernelPipeline(const void* host_func,
   return cudaSuccess;
 }
 
+void LaunchEngine::UnregisterKernel(const void* host_func) noexcept {
+  if (host_func == nullptr) {
+    return;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  kernels_.Remove(host_func);
+}
+
 void LaunchEngine::Clear() noexcept {
   std::unique_lock<std::shared_mutex> lock(mutex_);
   kernels_.Clear();

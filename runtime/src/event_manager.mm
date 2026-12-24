@@ -297,6 +297,8 @@ cudaError_t EventManager::StreamWaitEvent(cudaStream_t stream_handle, cudaEvent_
       }
     }
 
+    streams.WaitForMetal4EventLocked(stream_state.get(), event->shared_event, ticket);
+
     id<MTLCommandBuffer> command_buffer = [target_queue commandBufferWithUnretainedReferences];
     if (command_buffer == nil) {
       return RecordError(cudaErrorLaunchFailure);
