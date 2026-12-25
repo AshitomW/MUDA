@@ -26,6 +26,12 @@
 #pragma clang diagnostic ignored "-Wnull-dereference"
 #pragma clang diagnostic ignored "-Wimplicit-fallthrough"
 #pragma clang diagnostic ignored "-Wnewline-eof"
+#include <clang/AST/ASTContext.h>
+#include <clang/AST/Decl.h>
+#include <clang/AST/DeclTemplate.h>
+#include <clang/AST/PrettyPrinter.h>
+#include <clang/AST/TemplateBase.h>
+#include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/FrontendActions.h>
 #include <clang/Tooling/Tooling.h>
@@ -116,11 +122,112 @@ namespace muda::compiler::clang_frontend {
   return args;
 }
 
+[[nodiscard]] inline std::string SanitizeMangledToken(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (char c : raw) {
+    const auto ch = static_cast<unsigned char>(c);
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+        ch == '_') {
+      out.push_back(static_cast<char>(ch));
+    } else if (ch == '*') {
+      out += "ptr";
+    } else if (ch == '&') {
+      out += "ref";
+    } else if (!out.empty() && out.back() != '_') {
+      out.push_back('_');
+    }
+  }
+  while (!out.empty() && out.back() == '_') {
+    out.pop_back();
+  }
+  return out.empty() ? std::string("T") : out;
+}
+
+[[nodiscard]] inline std::string MangleTemplateArg(const clang::TemplateArgument& arg,
+                                                   const clang::ASTContext& ctx) {
+  switch (arg.getKind()) {
+    case clang::TemplateArgument::Type: {
+      clang::PrintingPolicy policy(ctx.getLangOpts());
+      policy.SuppressTagKeyword = true;
+      policy.Bool = true;
+      const clang::QualType qt = arg.getAsType().getCanonicalType().getUnqualifiedType();
+      std::string spelling = qt.getAsString(policy);
+      if (spelling == "unsigned int") {
+        spelling = "uint";
+      } else if (spelling == "unsigned short") {
+        spelling = "ushort";
+      } else if (spelling == "unsigned char") {
+        spelling = "uchar";
+      } else if (spelling == "unsigned long long") {
+        spelling = "ull";
+      } else if (spelling == "long long") {
+        spelling = "ll";
+      }
+      return SanitizeMangledToken(spelling);
+    }
+    case clang::TemplateArgument::Integral: {
+      const llvm::APSInt val = arg.getAsIntegral();
+      if (val.isSigned() && val.isNegative()) {
+        llvm::SmallString<32> s;
+        (-val).toString(s, 10, false);
+        return "neg" + std::string(s.data(), s.size());
+      }
+      llvm::SmallString<32> s;
+      val.toString(s, 10, false);
+      return std::string(s.data(), s.size());
+    }
+    default:
+      break;
+  }
+  std::string buf;
+  llvm::raw_string_ostream os(buf);
+  clang::PrintingPolicy policy(ctx.getLangOpts());
+  arg.print(policy, os, false);
+  return SanitizeMangledToken(os.str());
+}
+
+[[nodiscard]] inline std::string MangleFunctionName(const clang::FunctionDecl* decl,
+                                                    const clang::ASTContext& ctx) {
+  if (decl == nullptr) {
+    return "";
+  }
+  std::string base = decl->getNameAsString();
+  if (!decl->isFunctionTemplateSpecialization()) {
+    return base;
+  }
+  const clang::TemplateArgumentList* args = decl->getTemplateSpecializationArgs();
+  if (args == nullptr || args->size() == 0) {
+    return base;
+  }
+  for (unsigned i = 0; i < args->size(); ++i) {
+    base += "__";
+    base += MangleTemplateArg(args->get(i), ctx);
+  }
+  return base;
+}
+
 struct ClangErrorDiagnostic {
   bool in_main_file = false;
   unsigned offset = 0;
+  std::string file;
+  unsigned line = 0;
+  unsigned col = 0;
   std::string message;
 };
+
+[[nodiscard]] inline std::string FormatClangDiagnostic(const ClangErrorDiagnostic& err) {
+  std::string out;
+  if (!err.file.empty() && err.line > 0) {
+    out += err.file + ":" + std::to_string(err.line);
+    if (err.col > 0) {
+      out += ":" + std::to_string(err.col);
+    }
+    out += ": ";
+  }
+  out += err.message;
+  return out;
+}
 
 [[nodiscard]] inline bool RunClangFrontendAction(
     std::string_view input_source, bool device_only,
@@ -143,17 +250,31 @@ struct ClangErrorDiagnostic {
         info.FormatDiagnostic(msg);
         bool in_main_file = false;
         unsigned offset = 0;
+        std::string file;
+        unsigned line = 0;
+        unsigned col = 0;
         if (info.hasSourceManager() && info.getLocation().isValid()) {
           const clang::SourceManager& sm = info.getSourceManager();
           const clang::SourceLocation exp = sm.getExpansionLoc(info.getLocation());
-          if (exp.isValid() && sm.isInMainFile(exp)) {
-            in_main_file = true;
-            offset = sm.getFileOffset(exp);
+          if (exp.isValid()) {
+            const clang::PresumedLoc ploc = sm.getPresumedLoc(exp);
+            if (ploc.isValid()) {
+              file = ploc.getFilename();
+              line = ploc.getLine();
+              col = ploc.getColumn();
+            }
+            if (sm.isInMainFile(exp)) {
+              in_main_file = true;
+              offset = sm.getFileOffset(exp);
+            }
           }
         }
         out_->push_back(ClangErrorDiagnostic{
             .in_main_file = in_main_file,
             .offset = offset,
+            .file = std::move(file),
+            .line = line,
+            .col = col,
             .message = std::string(msg.data(), msg.size()),
         });
       }

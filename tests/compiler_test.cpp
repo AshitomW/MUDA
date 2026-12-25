@@ -74,6 +74,203 @@ int main() {
     }
   }
 
+  // 1b. End-to-end GPU test (works via runtime JIT even without offline `xcrun metal`):
+  //     DXT-style multi-helper kernel exercising cooperative_groups, divergent tile sync,
+  //     __constant__ tables, hoisted __shared__, builtin propagation, T& refs, swap<T>,
+  //     __saturatef/rintf, and macros.
+  {
+    const std::filesystem::path dxt_hdr = temp_dir.path() / "dxt_dev_helper.h";
+    const std::filesystem::path host_hdr = temp_dir.path() / "dxt_host_helper.h";
+    const std::filesystem::path dxt_cu = temp_dir.path() / "dxt_style.cu";
+    {
+      std::ofstream out(dxt_hdr);
+      out << "__device__ inline float dxt_scale(float x) { return x * (1.0f / 255.0f); }\n";
+    }
+    {
+      std::ofstream out(host_hdr);
+      out << "inline int dxt_expected_word() { return 4; }\n";
+    }
+    {
+      std::ofstream out(dxt_cu);
+      out << R"CUDA(
+#include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+#include <cuda_runtime.h>
+#include <cstdio>
+#include "dxt_dev_helper.h"
+#include "dxt_host_helper.h"
+
+#define NUM_THREADS 64
+#define USE_TABLES 1
+
+__constant__ const int kProds[4] = {1, 2, 3, 4};
+
+template <class T>
+__device__ inline void my_swap(T& a, T& b) {
+  T tmp = a;
+  a = b;
+  b = tmp;
+}
+
+__device__ void inner_tile_reverse(float* colors, cg::thread_group tile) {
+  __shared__ float dps[16];
+  const int tid = threadIdx.x;
+  dps[tid] = colors[tid];
+  cg::sync(tile);
+  colors[tid] = rintf(__saturatef(dps[15 - tid]) * 31.0f);
+}
+
+__device__ void round_word(ushort* out_w, ushort val) {
+  *out_w = val;
+}
+
+__device__ void load_and_swap(float* colors, ushort& out_w, cg::thread_block cta) {
+  const int idx = threadIdx.x;
+  cg::thread_group tile = cg::tiled_partition(cta, 16);
+  if (idx < 16) {
+    inner_tile_reverse(colors, tile);
+  }
+  ushort a = static_cast<ushort>(kProds[0]);
+  ushort b = static_cast<ushort>(kProds[3]);
+  my_swap(a, b);
+  round_word(&out_w, a);
+}
+
+__global__ void dxt_style_kernel(const float* in, float* out, ushort* words) {
+  cg::thread_block cta = cg::this_thread_block();
+  __shared__ float colors[16];
+  const int idx = threadIdx.x;
+  if (idx < 16) {
+    colors[idx] = dxt_scale(in[idx]);
+  }
+  cg::sync(cta);
+  ushort w = 0;
+  load_and_swap(colors, w, cta);
+  cg::sync(cta);
+  if (idx < 16) {
+    out[idx] = colors[idx];
+  }
+  if (idx == 0) {
+    words[blockIdx.x] = w;
+  }
+}
+
+int main() {
+  float h_in[16];
+  float h_out[16] = {};
+  ushort h_word[1] = {};
+  for (int i = 0; i < 16; ++i) {
+    h_in[i] = static_cast<float>(i * 17);
+  }
+  float* d_in = nullptr;
+  float* d_out = nullptr;
+  ushort* d_word = nullptr;
+  if (cudaMalloc(reinterpret_cast<void**>(&d_in), sizeof(h_in)) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&d_out), sizeof(h_out)) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&d_word), sizeof(h_word)) != cudaSuccess) {
+    return 1;
+  }
+  cudaMemcpy(d_in, h_in, sizeof(h_in), cudaMemcpyHostToDevice);
+  dxt_style_kernel<<<1, NUM_THREADS>>>(d_in, d_out, d_word);
+  if (cudaDeviceSynchronize() != cudaSuccess) {
+    return 2;
+  }
+  cudaMemcpy(h_out, d_out, sizeof(h_out), cudaMemcpyDeviceToHost);
+  cudaMemcpy(h_word, d_word, sizeof(h_word), cudaMemcpyDeviceToHost);
+  cudaFree(d_in);
+  cudaFree(d_out);
+  cudaFree(d_word);
+  if (h_word[0] != static_cast<ushort>(dxt_expected_word())) {
+    std::printf("BAD_WORD=%u\n", static_cast<unsigned>(h_word[0]));
+    return 3;
+  }
+  if (h_out[0] < 30.9f || h_out[15] > 0.1f) {
+    std::printf("BAD_OUT=%f,%f\n", h_out[0], h_out[15]);
+    return 4;
+  }
+  std::printf("DXT_STYLE_OK\n");
+  return 0;
+}
+)CUDA";
+    }
+    const std::filesystem::path dxt_bin = temp_dir.path() / "dxt_style_bin";
+    muda::compiler::CompileOptions dxt_opts;
+    dxt_opts.input = dxt_cu;
+    dxt_opts.output = dxt_bin;
+    dxt_opts.output_kind = muda::compiler::OutputKind::kExecutable;
+    dxt_opts.include_dirs.push_back(temp_dir.path());
+    const auto dxt_res = muda::compiler::Compile(dxt_opts);
+    if (dxt_res.status != muda::compiler::Status::kOk) {
+      std::cerr << "dxt_style compile failed [" << dxt_res.diagnostic_id()
+                << "]: " << dxt_res.message() << " | " << dxt_res.detail << "\n";
+      return 1;
+    }
+    if (!RunExecutableAndCheckOutput(dxt_bin, "DXT_STYLE_OK")) {
+      return 1;
+    }
+  }
+
+  // 1c. End-to-end GPU test for templated __global__ kernel monomorphization.
+  {
+    const std::filesystem::path tmpl_cu = temp_dir.path() / "tmpl_global.cu";
+    {
+      std::ofstream out(tmpl_cu);
+      out << R"CUDA(
+#include <cuda_runtime.h>
+#include <cstdio>
+
+template <typename T, int TILE>
+__global__ void fill_tiled(T* out) {
+  __shared__ T smem[TILE];
+  const int tid = threadIdx.x;
+  smem[tid] = static_cast<T>(TILE + tid);
+  __syncthreads();
+  out[tid] = smem[tid];
+}
+
+int main() {
+  float h_f[32] = {};
+  int h_i[16] = {};
+  float* d_f = nullptr;
+  int* d_i = nullptr;
+  if (cudaMalloc(reinterpret_cast<void**>(&d_f), sizeof(h_f)) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&d_i), sizeof(h_i)) != cudaSuccess) {
+    return 1;
+  }
+  fill_tiled<float, 32><<<1, 32>>>(d_f);
+  fill_tiled<int, 16><<<1, 16>>>(d_i);
+  if (cudaDeviceSynchronize() != cudaSuccess) {
+    return 2;
+  }
+  cudaMemcpy(h_f, d_f, sizeof(h_f), cudaMemcpyDeviceToHost);
+  cudaMemcpy(h_i, d_i, sizeof(h_i), cudaMemcpyDeviceToHost);
+  cudaFree(d_f);
+  cudaFree(d_i);
+  if (h_f[0] != 32.0f || h_f[31] != 63.0f || h_i[0] != 16 || h_i[15] != 31) {
+    std::printf("BAD_TMPL=%f,%f,%d,%d\n", h_f[0], h_f[31], h_i[0], h_i[15]);
+    return 3;
+  }
+  std::printf("TMPL_GLOBAL_OK\n");
+  return 0;
+}
+)CUDA";
+    }
+    const std::filesystem::path tmpl_bin = temp_dir.path() / "tmpl_global_bin";
+    muda::compiler::CompileOptions tmpl_opts;
+    tmpl_opts.input = tmpl_cu;
+    tmpl_opts.output = tmpl_bin;
+    tmpl_opts.output_kind = muda::compiler::OutputKind::kExecutable;
+    const auto tmpl_res = muda::compiler::Compile(tmpl_opts);
+    if (tmpl_res.status != muda::compiler::Status::kOk) {
+      std::cerr << "tmpl_global compile failed [" << tmpl_res.diagnostic_id()
+                << "]: " << tmpl_res.message() << " | " << tmpl_res.detail << "\n";
+      return 1;
+    }
+    if (!RunExecutableAndCheckOutput(tmpl_bin, "TMPL_GLOBAL_OK")) {
+      return 1;
+    }
+  }
+
   if (!muda::compiler::MetalToolchainAvailable()) {
     std::cout << "skip: Metal toolchain unavailable\n";
     return 77;

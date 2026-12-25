@@ -45,14 +45,17 @@ namespace {
 
 std::string FormatParameterCppDeclaration(const KernelParameter& param) {
   std::string decl;
+  const std::string_view type_name =
+      param.custom_type_name.empty() ? CudaTypeName(param.type)
+                                     : std::string_view(param.custom_type_name);
   if (param.is_pointer()) {
     if (param.is_const()) {
       decl += "const ";
     }
-    decl += CudaTypeName(param.type);
+    decl += type_name;
     decl += "* ";
   } else {
-    decl += CudaTypeName(param.type);
+    decl += type_name;
     decl += " ";
   }
   decl += param.name;
@@ -176,11 +179,74 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
   HostRewriterVisitor(clang::ASTContext& ctx, clang::Rewriter& rewriter,
                       std::span<const TranslatedKernel> kernels,
                       std::vector<std::pair<unsigned, unsigned>>* out_excluded_ranges)
-      : sm_(ctx.getSourceManager()),
+      : ctx_(ctx),
+        sm_(ctx.getSourceManager()),
         lang_opts_(ctx.getLangOpts()),
         rewriter_(rewriter),
         kernels_(kernels),
         excluded_ranges_(out_excluded_ranges) {}
+
+  bool VisitVarDecl(clang::VarDecl* decl) {
+    if (decl == nullptr || !sm_.isInMainFile(sm_.getExpansionLoc(decl->getLocation()))) {
+      return true;
+    }
+    if (const auto* attr = decl->getAttr<clang::CUDAConstantAttr>()) {
+      RemoveAttrRange(attr->getRange());
+    }
+    return true;
+  }
+
+  bool TraverseFunctionTemplateDecl(clang::FunctionTemplateDecl* tmpl) {
+    if (tmpl == nullptr || !sm_.isInMainFile(sm_.getExpansionLoc(tmpl->getLocation()))) {
+      return clang::RecursiveASTVisitor<HostRewriterVisitor>::TraverseFunctionTemplateDecl(tmpl);
+    }
+    const clang::FunctionDecl* decl = tmpl->getTemplatedDecl();
+    if (decl == nullptr) {
+      return true;
+    }
+    const bool is_global = decl->hasAttr<clang::CUDAGlobalAttr>();
+    const bool is_device = decl->hasAttr<clang::CUDADeviceAttr>();
+    const bool is_host = decl->hasAttr<clang::CUDAHostAttr>();
+
+    if (is_global) {
+      RecordExcludedRange(tmpl->getSourceRange());
+      if (decl->isThisDeclarationADefinition()) {
+        const std::string base_name = decl->getNameAsString();
+        std::string launchers;
+        for (const TranslatedKernel& kernel : kernels_) {
+          if (kernel.template_base_name == base_name) {
+            launchers += GenerateKernelStubAndLauncher(kernel);
+          }
+        }
+        ReplaceRange(tmpl->getSourceRange(), launchers);
+      } else {
+        RemoveDeclWithTrailingSemicolon(tmpl->getSourceRange());
+      }
+      return true;
+    }
+
+    if (is_device && !is_host) {
+      RecordExcludedRange(tmpl->getSourceRange());
+      if (decl->isThisDeclarationADefinition()) {
+        ReplaceRange(tmpl->getSourceRange(), "");
+      } else {
+        RemoveDeclWithTrailingSemicolon(tmpl->getSourceRange());
+      }
+      return true;
+    }
+
+    if (is_device) {
+      if (const auto* attr = decl->getAttr<clang::CUDADeviceAttr>()) {
+        RemoveAttrRange(attr->getRange());
+      }
+    }
+    if (is_host) {
+      if (const auto* attr = decl->getAttr<clang::CUDAHostAttr>()) {
+        RemoveAttrRange(attr->getRange());
+      }
+    }
+    return true;
+  }
 
   bool TraverseFunctionDecl(clang::FunctionDecl* decl) {
     if (decl == nullptr || !sm_.isInMainFile(sm_.getExpansionLoc(decl->getLocation()))) {
@@ -271,7 +337,8 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
       stream = "nullptr";
     }
 
-    std::string replacement = "__muda_launch_" + callee->getNameAsString() + "(dim3(" + grid +
+    const std::string launch_name = MangleFunctionName(callee, ctx_);
+    std::string replacement = "__muda_launch_" + launch_name + "(dim3(" + grid +
                               "), dim3(" + block + "), static_cast<size_t>(" + shared +
                               "), static_cast<cudaStream_t>(" + stream + ")";
     for (unsigned i = 0; i < call->getNumArgs(); ++i) {
@@ -342,6 +409,7 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
     }
   }
 
+  const clang::ASTContext& ctx_;
   const clang::SourceManager& sm_;
   const clang::LangOptions& lang_opts_;
   clang::Rewriter& rewriter_;
@@ -450,6 +518,13 @@ HostRewriteResult RewriteHostCudaToCppWithClang(std::string_view cuda_source,
   full_cpp.reserve(body_rewritten.size() + payload_size * 5 + 1024);
   full_cpp += "#include <cuda_runtime.h>\n";
   full_cpp += "#include <cstddef>\n";
+  full_cpp +=
+      "#ifndef MUDA_HOST_SCALAR_ALIASES\n#define MUDA_HOST_SCALAR_ALIASES\n"
+      "using uchar = unsigned char;\n"
+      "using ushort = unsigned short;\n"
+      "using uint = unsigned int;\n"
+      "using ulong = unsigned long long;\n"
+      "#endif\n";
   full_cpp += body_rewritten;
   full_cpp += GenerateEmbeddedRegistration(kernels, metallib_bytes, msl_source);
   return {DiagnosticCode::kOk, std::move(full_cpp)};

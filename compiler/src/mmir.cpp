@@ -105,39 +105,177 @@ bool ModuleUsesFp64(const Module& module) noexcept {
   return false;
 }
 
+constexpr std::string_view GetMudaCooperativeGroupsMslPreamble() noexcept {
+  return R"MSL(
+namespace cooperative_groups {
+struct thread_group {
+  uint _size;
+  uint _rank;
+  inline void sync() const {
+    if (_size <= 32u) {
+      simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    } else {
+      threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
+  }
+  inline uint size() const { return _size; }
+  inline uint thread_rank() const { return _rank; }
+};
+struct thread_block {
+  uint _size;
+  uint _rank;
+  inline operator thread_group() const { return thread_group{_size, _rank}; }
+  inline void sync() const {
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  }
+  inline uint size() const { return _size; }
+  inline uint thread_rank() const { return _rank; }
+};
+template <uint Size>
+struct thread_block_tile {
+  uint _rank;
+  inline operator thread_group() const { return thread_group{Size, _rank}; }
+  inline void sync() const {
+    if (Size <= 32u) {
+      simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    } else {
+      threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
+  }
+  inline constexpr uint size() const { return Size; }
+  inline uint thread_rank() const { return _rank; }
+  template <typename T> inline T shfl(T var, int src) const { return simd_shuffle(var, static_cast<ushort>(src)); }
+  template <typename T> inline T shfl_down(T var, uint delta) const { return simd_shuffle_down(var, static_cast<ushort>(delta)); }
+  template <typename T> inline T shfl_up(T var, uint delta) const { return simd_shuffle_up(var, static_cast<ushort>(delta)); }
+  template <typename T> inline T shfl_xor(T var, int mask) const { return simd_shuffle_xor(var, static_cast<ushort>(mask)); }
+  inline uint ballot(int pred) const { return static_cast<uint>(static_cast<ulong>(simd_ballot(pred != 0))); }
+  inline int any(int pred) const { return simd_any(pred != 0) ? 1 : 0; }
+  inline int all(int pred) const { return simd_all(pred != 0) ? 1 : 0; }
+};
+inline thread_block this_thread_block() { return thread_block{1024u, 0u}; }
+inline thread_group tiled_partition(thread_group parent, uint tile_size) {
+  return thread_group{tile_size, parent._rank % (tile_size > 0u ? tile_size : 1u)};
+}
+template <uint Size>
+inline thread_block_tile<Size> tiled_partition(thread_group parent) {
+  return thread_block_tile<Size>{parent._rank % (Size > 0u ? Size : 1u)};
+}
+inline void sync(thread_block) {
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+}
+inline void sync(thread_group g) { g.sync(); }
+template <uint Size>
+inline void sync(thread_block_tile<Size> g) { g.sync(); }
+}  // namespace cooperative_groups
+)MSL";
+}
+
+std::string_view SharedElemMslType(const SharedAllocation& alloc) noexcept {
+  return alloc.custom_type_name.empty() ? MslTypeName(alloc.element_type)
+                                        : std::string_view(alloc.custom_type_name);
+}
+
 void EmitDeviceFunctionMsl(const DeviceFunction& fn, std::string* out) {
+  std::size_t ptr_template_count = 0;
+  for (const KernelParameter& param : fn.parameters) {
+    if (param.is_pointer()) {
+      ++ptr_template_count;
+    }
+  }
+  if (ptr_template_count > 0) {
+    *out += "template <";
+    for (std::size_t t = 0; t < ptr_template_count; ++t) {
+      if (t > 0) {
+        *out += ", ";
+      }
+      *out += "typename _MudaPtr";
+      *out += std::to_string(t);
+    }
+    *out += ">\n";
+  }
+
   *out += "inline ";
   if (fn.returns_void) {
     *out += "void ";
+  } else if (!fn.custom_return_type.empty()) {
+    *out += fn.custom_return_type;
+    out->push_back(' ');
   } else {
     *out += MslTypeName(fn.return_type);
     out->push_back(' ');
   }
   *out += fn.name;
   *out += "(";
-  for (std::size_t index = 0; index < fn.parameters.size(); ++index) {
-    if (index > 0) {
+
+  bool has_param = false;
+  const auto append_sep = [&]() {
+    if (has_param) {
       *out += ", ";
     }
-    const KernelParameter& param = fn.parameters[index];
+    has_param = true;
+  };
+
+  std::size_t ptr_idx = 0;
+  for (const KernelParameter& param : fn.parameters) {
+    append_sep();
     if (param.is_pointer()) {
-      *out += AddressSpaceName(param.address_space);
+      *out += "_MudaPtr";
+      *out += std::to_string(ptr_idx++);
       out->push_back(' ');
+    } else if (param.is_reference) {
+      *out += "thread ";
       if (param.is_const()) {
         *out += "const ";
       }
       *out += param.metal_type();
-      *out += "* ";
+      *out += "& ";
     } else {
-      if (param.is_const()) {
-        // Value parameter
-      }
       *out += param.metal_type();
       out->push_back(' ');
     }
     *out += param.name;
   }
-  *out += ")\n{\n  ";
+
+  for (const HoistedSharedParam& hp : fn.hoisted_shared) {
+    append_sep();
+    *out += "threadgroup ";
+    *out += SharedElemMslType(hp.alloc);
+    *out += "* ";
+    *out += hp.is_own ? hp.local_name : hp.mangled_name;
+  }
+
+  if ((fn.required_builtins & BuiltinFlag::kTid) != 0u) {
+    append_sep();
+    *out += "uint3 thread_position_in_threadgroup";
+  }
+  if ((fn.required_builtins & BuiltinFlag::kTgid) != 0u) {
+    append_sep();
+    *out += "uint3 threadgroup_position_in_grid";
+  }
+  if ((fn.required_builtins & BuiltinFlag::kTpt) != 0u) {
+    append_sep();
+    *out += "uint3 threads_per_threadgroup";
+  }
+  if ((fn.required_builtins & BuiltinFlag::kTpg) != 0u) {
+    append_sep();
+    *out += "uint3 threadgroups_per_grid";
+  }
+  if ((fn.required_builtins & BuiltinFlag::kSimdLane) != 0u) {
+    append_sep();
+    *out += "uint simd_lane_id";
+  }
+  if ((fn.required_builtins & BuiltinFlag::kSimdGroup) != 0u) {
+    append_sep();
+    *out += "uint simd_group_id";
+  }
+
+  *out += ")\n{\n";
+  for (const std::string& line : fn.template_prologue) {
+    *out += "  ";
+    *out += line;
+    out->push_back('\n');
+  }
+  *out += "  ";
   *out += fn.lowered_body;
   *out += "\n}\n\n";
 }
@@ -181,7 +319,7 @@ void EmitKernelFunctionMsl(const KernelFunction& kernel, std::string* out) {
     if (shared.is_dynamic) {
       append_comma();
       *out += "    threadgroup ";
-      *out += MslTypeName(shared.element_type);
+      *out += SharedElemMslType(shared);
       *out += "* ";
       *out += shared.name;
       *out += " [[threadgroup(0)]]";
@@ -189,13 +327,13 @@ void EmitKernelFunctionMsl(const KernelFunction& kernel, std::string* out) {
     }
   }
 
-  std::uint32_t builtins = 0u;
-  constexpr std::uint32_t kTid = 1u << 0;
-  constexpr std::uint32_t kTgid = 1u << 1;
-  constexpr std::uint32_t kTpt = 1u << 2;
-  constexpr std::uint32_t kTpg = 1u << 3;
-  constexpr std::uint32_t kSimdLane = 1u << 4;
-  constexpr std::uint32_t kSimdGroup = 1u << 5;
+  std::uint32_t builtins = kernel.required_builtins;
+  constexpr std::uint32_t kTid = BuiltinFlag::kTid;
+  constexpr std::uint32_t kTgid = BuiltinFlag::kTgid;
+  constexpr std::uint32_t kTpt = BuiltinFlag::kTpt;
+  constexpr std::uint32_t kTpg = BuiltinFlag::kTpg;
+  constexpr std::uint32_t kSimdLane = BuiltinFlag::kSimdLane;
+  constexpr std::uint32_t kSimdGroup = BuiltinFlag::kSimdGroup;
   {
     const std::string_view body = kernel.lowered_body;
     for (std::size_t i = 0; i < body.size();) {
@@ -259,14 +397,32 @@ void EmitKernelFunctionMsl(const KernelFunction& kernel, std::string* out) {
   }
   *out += ")\n{\n";
 
+  for (const std::string& line : kernel.template_prologue) {
+    *out += "  ";
+    *out += line;
+    out->push_back('\n');
+  }
+
   for (const SharedAllocation& shared : kernel.shared_allocations) {
     if (!shared.is_dynamic) {
       *out += "  threadgroup ";
-      *out += MslTypeName(shared.element_type);
+      *out += SharedElemMslType(shared);
       out->push_back(' ');
       *out += shared.name;
       out->push_back('[');
       *out += shared.count_expression;
+      *out += "];\n";
+    }
+  }
+
+  for (const HoistedSharedParam& hp : kernel.hoisted_shared) {
+    if (!hp.alloc.is_dynamic) {
+      *out += "  threadgroup ";
+      *out += SharedElemMslType(hp.alloc);
+      out->push_back(' ');
+      *out += hp.mangled_name;
+      out->push_back('[');
+      *out += hp.alloc.count_expression;
       *out += "];\n";
     }
   }
@@ -320,7 +476,7 @@ DiagnosticCode VerifyModule(const Module& module) noexcept {
 
 std::string EmitMslModule(const Module& module) {
   std::string msl;
-  msl.reserve(1024);
+  msl.reserve(2048);
   msl += "#include <metal_stdlib>\n";
   if (ModuleUsesSimdgroupMatrix(module)) {
     msl += "#include <metal_simdgroup_matrix>\n";
@@ -330,12 +486,46 @@ std::string EmitMslModule(const Module& module) {
     msl += GetMudaFp64MslPreamble(module.fp64_policy);
     msl.push_back('\n');
   }
+  if (module.uses_cooperative_groups) {
+    msl += GetMudaCooperativeGroupsMslPreamble();
+    msl.push_back('\n');
+    for (const std::string& alias : module.cg_namespace_aliases) {
+      msl += "namespace " + alias + " = cooperative_groups;\n";
+    }
+    if (!module.cg_namespace_aliases.empty()) {
+      msl.push_back('\n');
+    }
+  }
+
+  for (const std::string& macro : module.macro_defs) {
+    msl += macro;
+    msl.push_back('\n');
+  }
+  if (!module.macro_defs.empty()) {
+    msl.push_back('\n');
+  }
 
   for (const std::string& inc : module.includes) {
     msl += inc;
     msl.push_back('\n');
   }
   if (!module.includes.empty()) {
+    msl.push_back('\n');
+  }
+
+  for (const std::string& ty : module.type_decls) {
+    msl += ty;
+    msl.push_back('\n');
+  }
+  if (!module.type_decls.empty()) {
+    msl.push_back('\n');
+  }
+
+  for (const std::string& cdecl : module.constant_decls) {
+    msl += cdecl;
+    msl.push_back('\n');
+  }
+  if (!module.constant_decls.empty()) {
     msl.push_back('\n');
   }
 
@@ -354,7 +544,7 @@ std::string EmitMslModule(const Module& module) {
 
 std::string EmitMslKernel(const Module& module, const KernelFunction& kernel) {
   std::string msl;
-  msl.reserve(1024);
+  msl.reserve(2048);
   msl += "#include <metal_stdlib>\n";
   if (ModuleUsesSimdgroupMatrix(module) ||
       kernel.lowered_body.find("simdgroup_") != std::string::npos) {
@@ -365,12 +555,46 @@ std::string EmitMslKernel(const Module& module, const KernelFunction& kernel) {
     msl += GetMudaFp64MslPreamble(module.fp64_policy);
     msl.push_back('\n');
   }
+  if (module.uses_cooperative_groups) {
+    msl += GetMudaCooperativeGroupsMslPreamble();
+    msl.push_back('\n');
+    for (const std::string& alias : module.cg_namespace_aliases) {
+      msl += "namespace " + alias + " = cooperative_groups;\n";
+    }
+    if (!module.cg_namespace_aliases.empty()) {
+      msl.push_back('\n');
+    }
+  }
+
+  for (const std::string& macro : module.macro_defs) {
+    msl += macro;
+    msl.push_back('\n');
+  }
+  if (!module.macro_defs.empty()) {
+    msl.push_back('\n');
+  }
 
   for (const std::string& inc : module.includes) {
     msl += inc;
     msl.push_back('\n');
   }
   if (!module.includes.empty()) {
+    msl.push_back('\n');
+  }
+
+  for (const std::string& ty : module.type_decls) {
+    msl += ty;
+    msl.push_back('\n');
+  }
+  if (!module.type_decls.empty()) {
+    msl.push_back('\n');
+  }
+
+  for (const std::string& cdecl : module.constant_decls) {
+    msl += cdecl;
+    msl.push_back('\n');
+  }
+  if (!module.constant_decls.empty()) {
     msl.push_back('\n');
   }
 

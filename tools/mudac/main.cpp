@@ -357,6 +357,9 @@ int main(int argc, char** argv) {
   const muda::compiler::CompileResult result = muda::compiler::Compile(options);
   if (result.status != muda::compiler::Status::kOk) {
     std::cerr << "mudac [" << result.diagnostic_id() << "]: " << result.message() << "\n";
+    if (!result.detail.empty()) {
+      std::cerr << "  " << result.detail << "\n";
+    }
     return 1;
   }
 

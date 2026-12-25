@@ -144,8 +144,10 @@ __device__ float fmaxf(float a, float b);
 __device__ double fmax(double a, double b);
 __device__ float expf(float x);
 __device__ float __expf(float x);
+__device__ float exp2f(float x);
 __device__ float logf(float x);
 __device__ float __logf(float x);
+__device__ float log2f(float x);
 __device__ float sinf(float x);
 __device__ float __sinf(float x);
 __device__ float cosf(float x);
@@ -156,12 +158,19 @@ __device__ float powf(float x, float y);
 __device__ float floorf(float x);
 __device__ float ceilf(float x);
 __device__ float roundf(float x);
+__device__ float rintf(float x);
+__device__ float nearbyintf(float x);
+__device__ float truncf(float x);
 __device__ float fmodf(float x, float y);
+__device__ float copysignf(float x, float y);
+__device__ float __saturatef(float x);
 
 // Minimal printf declaration so AST parses and diagnoses ALY-C009 cleanly
 __device__ int printf(const char* format, ...);
-#else
-// Host-mode CUDA kernel launch configuration hooks required by Clang Sema for <<<...>>>
+#endif
+
+// CUDA kernel launch configuration hooks required by Clang Sema to parse <<<...>>>
+// (including templated kernel instantiations inside host functions under --cuda-device-only).
 extern "C" int cudaConfigureCall(dim3 gridDim, dim3 blockDim,
                                  size_t sharedMem = 0,
                                  cudaStream_t stream = nullptr);
@@ -171,7 +180,6 @@ extern "C" int __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim,
 extern "C" int __cudaPopCallConfiguration(dim3* gridDim, dim3* blockDim,
                                           size_t* sharedMem,
                                           cudaStream_t* stream);
-#endif
 
 #endif // MUDA_CLANG_CUDA_PREAMBLE_CUH
 )CUDA";
