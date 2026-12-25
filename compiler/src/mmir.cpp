@@ -175,7 +175,13 @@ std::string_view SharedElemMslType(const SharedAllocation& alloc) noexcept {
                                         : std::string_view(alloc.custom_type_name);
 }
 
-void EmitDeviceFunctionMsl(const DeviceFunction& fn, std::string* out) {
+std::string_view MutableConstantMslType(const MutableConstantBinding& mc) noexcept {
+  return mc.custom_type_name.empty() ? MslTypeName(mc.element_type)
+                                     : std::string_view(mc.custom_type_name);
+}
+
+void EmitDeviceFunctionOverload(const DeviceFunction& fn, std::string_view ref_space,
+                                std::string* out) {
   std::size_t ptr_template_count = 0;
   for (const KernelParameter& param : fn.parameters) {
     if (param.is_pointer()) {
@@ -223,7 +229,8 @@ void EmitDeviceFunctionMsl(const DeviceFunction& fn, std::string* out) {
       *out += std::to_string(ptr_idx++);
       out->push_back(' ');
     } else if (param.is_reference) {
-      *out += "thread ";
+      *out += ref_space;
+      out->push_back(' ');
       if (param.is_const()) {
         *out += "const ";
       }
@@ -234,6 +241,14 @@ void EmitDeviceFunctionMsl(const DeviceFunction& fn, std::string* out) {
       out->push_back(' ');
     }
     *out += param.name;
+  }
+
+  for (const MutableConstantBinding& mc : fn.mutable_constants) {
+    append_sep();
+    *out += "constant ";
+    *out += MutableConstantMslType(mc);
+    *out += mc.is_array ? "* " : "& ";
+    *out += mc.name;
   }
 
   for (const HoistedSharedParam& hp : fn.hoisted_shared) {
@@ -280,6 +295,27 @@ void EmitDeviceFunctionMsl(const DeviceFunction& fn, std::string* out) {
   *out += "\n}\n\n";
 }
 
+void EmitDeviceFunctionMsl(const DeviceFunction& fn, std::string* out) {
+  bool has_ref = false;
+  bool all_refs_const = true;
+  for (const KernelParameter& param : fn.parameters) {
+    if (param.is_reference) {
+      has_ref = true;
+      if (!param.is_const()) {
+        all_refs_const = false;
+      }
+    }
+  }
+  EmitDeviceFunctionOverload(fn, "thread", out);
+  if (has_ref) {
+    EmitDeviceFunctionOverload(fn, "threadgroup", out);
+    EmitDeviceFunctionOverload(fn, "device", out);
+    if (all_refs_const) {
+      EmitDeviceFunctionOverload(fn, "constant", out);
+    }
+  }
+}
+
 void EmitKernelFunctionMsl(const KernelFunction& kernel, std::string* out) {
   const std::string& emitted_name = kernel.msl_name.empty() ? kernel.name : kernel.msl_name;
   *out += "kernel void ";
@@ -299,7 +335,10 @@ void EmitKernelFunctionMsl(const KernelFunction& kernel, std::string* out) {
     *out += "    ";
     *out += AddressSpaceName(parameter.address_space);
     out->push_back(' ');
-    if (parameter.is_pointer()) {
+    if (parameter.is_mutable_constant) {
+      *out += parameter.metal_type();
+      *out += parameter.is_reference ? "& " : "* ";
+    } else if (parameter.is_pointer()) {
       if (parameter.is_const()) {
         *out += "const ";
       }
@@ -486,6 +525,9 @@ std::string EmitMslModule(const Module& module) {
     msl += GetMudaFp64MslPreamble(module.fp64_policy);
     msl.push_back('\n');
   }
+  if (module.uses_warp_size) {
+    msl += "constant uint warpSize = 32u;\n\n";
+  }
   if (module.uses_cooperative_groups) {
     msl += GetMudaCooperativeGroupsMslPreamble();
     msl.push_back('\n');
@@ -554,6 +596,9 @@ std::string EmitMslKernel(const Module& module, const KernelFunction& kernel) {
   if (KernelUsesFp64(kernel) || ModuleUsesFp64(module)) {
     msl += GetMudaFp64MslPreamble(module.fp64_policy);
     msl.push_back('\n');
+  }
+  if (module.uses_warp_size) {
+    msl += "constant uint warpSize = 32u;\n\n";
   }
   if (module.uses_cooperative_groups) {
     msl += GetMudaCooperativeGroupsMslPreamble();

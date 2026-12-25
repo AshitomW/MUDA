@@ -22,6 +22,7 @@ struct KernelParameter {
   AccessQualifier access = AccessQualifier::kReadOnly;
   std::size_t buffer_index = 0;
   bool is_reference = false;
+  bool is_mutable_constant = false;
   std::string custom_type_name;
   std::size_t custom_byte_size = 0;
 

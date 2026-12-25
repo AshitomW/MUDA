@@ -6,8 +6,10 @@
 #include "cuda_runtime.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <new>
+#include <unordered_map>
 
 #include "device_manager.hpp"
 #include "error_state.hpp"
@@ -33,6 +35,44 @@ cudaError_t RunWithInit(Fn&& fn) noexcept {
     const cudaError_t init = ctx.EnsureInitialized();
     return (init != cudaSuccess) ? init : fn(ctx);
   });
+}
+
+struct ConstantSymbolEntry {
+  void* dev_ptr = nullptr;
+  size_t size = 0;
+  bool initialized = false;
+};
+
+std::mutex& ConstantSymbolMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::unordered_map<const void*, ConstantSymbolEntry>& ConstantSymbolTable() {
+  static std::unordered_map<const void*, ConstantSymbolEntry> table;
+  return table;
+}
+
+cudaError_t EnsureConstantSymbolAllocatedLocked(const void* host_symbol,
+                                                ConstantSymbolEntry* entry) {
+  if (entry == nullptr || host_symbol == nullptr || entry->size == 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (!entry->initialized) {
+    void* ptr = nullptr;
+    const cudaError_t alloc_err = cudaMalloc(&ptr, entry->size);
+    if (alloc_err != cudaSuccess) {
+      return alloc_err;
+    }
+    const cudaError_t copy_err = cudaMemcpy(ptr, host_symbol, entry->size, cudaMemcpyHostToDevice);
+    if (copy_err != cudaSuccess) {
+      (void)cudaFree(ptr);
+      return copy_err;
+    }
+    entry->dev_ptr = ptr;
+    entry->initialized = true;
+  }
+  return cudaSuccess;
 }
 
 }  // namespace
@@ -387,6 +427,131 @@ const char* cudaGetErrorName(cudaError_t error) { return muda::runtime::cudart::
 
 const char* cudaGetErrorString(cudaError_t error) {
   return muda::runtime::cudart::ErrorString(error);
+}
+
+cudaError_t mudaRegisterConstantSymbol(const void* hostSymbol, size_t size) {
+  if (hostSymbol == nullptr || size == 0) {
+    return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+  }
+  std::lock_guard<std::mutex> lock(muda::runtime::cudart::ConstantSymbolMutex());
+  auto& table = muda::runtime::cudart::ConstantSymbolTable();
+  auto it = table.find(hostSymbol);
+  if (it == table.end()) {
+    table.emplace(hostSymbol, muda::runtime::cudart::ConstantSymbolEntry{nullptr, size, false});
+  } else if (it->second.size < size) {
+    it->second.size = size;
+  }
+  return cudaSuccess;
+}
+
+void* mudaGetConstantSymbolAddress(const void* hostSymbol) {
+  if (hostSymbol == nullptr) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(muda::runtime::cudart::ConstantSymbolMutex());
+  auto& table = muda::runtime::cudart::ConstantSymbolTable();
+  auto it = table.find(hostSymbol);
+  if (it == table.end()) {
+    return nullptr;
+  }
+  if (muda::runtime::cudart::EnsureConstantSymbolAllocatedLocked(hostSymbol, &it->second) !=
+      cudaSuccess) {
+    return nullptr;
+  }
+  return it->second.dev_ptr;
+}
+
+cudaError_t mudaMemcpyToSymbolImpl(const void* symbol, const void* src, size_t count, size_t offset,
+                                   cudaMemcpyKind kind, cudaStream_t stream) {
+  if (symbol == nullptr || src == nullptr) {
+    return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+  }
+  void* dev_base = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(muda::runtime::cudart::ConstantSymbolMutex());
+    auto& table = muda::runtime::cudart::ConstantSymbolTable();
+    auto it = table.find(symbol);
+    if (it == table.end()) {
+      return muda::runtime::cudart::RecordError(cudaErrorSymbolNotFound);
+    }
+    if (offset > it->second.size || count > it->second.size - offset) {
+      return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+    }
+    const cudaError_t err =
+        muda::runtime::cudart::EnsureConstantSymbolAllocatedLocked(symbol, &it->second);
+    if (err != cudaSuccess) {
+      return err;
+    }
+    dev_base = it->second.dev_ptr;
+  }
+  auto* dst = static_cast<std::uint8_t*>(dev_base) + offset;
+  if (stream != nullptr) {
+    return cudaMemcpyAsync(dst, src, count, kind, stream);
+  }
+  return cudaMemcpy(dst, src, count, kind);
+}
+
+cudaError_t mudaMemcpyFromSymbolImpl(void* dst, const void* symbol, size_t count, size_t offset,
+                                     cudaMemcpyKind kind, cudaStream_t stream) {
+  if (dst == nullptr || symbol == nullptr) {
+    return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+  }
+  void* dev_base = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(muda::runtime::cudart::ConstantSymbolMutex());
+    auto& table = muda::runtime::cudart::ConstantSymbolTable();
+    auto it = table.find(symbol);
+    if (it == table.end()) {
+      return muda::runtime::cudart::RecordError(cudaErrorSymbolNotFound);
+    }
+    if (offset > it->second.size || count > it->second.size - offset) {
+      return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+    }
+    const cudaError_t err =
+        muda::runtime::cudart::EnsureConstantSymbolAllocatedLocked(symbol, &it->second);
+    if (err != cudaSuccess) {
+      return err;
+    }
+    dev_base = it->second.dev_ptr;
+  }
+  const auto* src = static_cast<const std::uint8_t*>(dev_base) + offset;
+  if (stream != nullptr) {
+    return cudaMemcpyAsync(dst, src, count, kind, stream);
+  }
+  return cudaMemcpy(dst, src, count, kind);
+}
+
+cudaError_t mudaGetSymbolAddressImpl(void** devPtr, const void* symbol) {
+  if (devPtr == nullptr || symbol == nullptr) {
+    return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+  }
+  std::lock_guard<std::mutex> lock(muda::runtime::cudart::ConstantSymbolMutex());
+  auto& table = muda::runtime::cudart::ConstantSymbolTable();
+  auto it = table.find(symbol);
+  if (it == table.end()) {
+    return muda::runtime::cudart::RecordError(cudaErrorSymbolNotFound);
+  }
+  const cudaError_t err =
+      muda::runtime::cudart::EnsureConstantSymbolAllocatedLocked(symbol, &it->second);
+  if (err != cudaSuccess) {
+    return err;
+  }
+  *devPtr = it->second.dev_ptr;
+  return cudaSuccess;
+}
+
+cudaError_t mudaGetSymbolSizeImpl(size_t* size, const void* symbol) {
+  if (size == nullptr || symbol == nullptr) {
+    return muda::runtime::cudart::RecordError(cudaErrorInvalidValue);
+  }
+  std::lock_guard<std::mutex> lock(muda::runtime::cudart::ConstantSymbolMutex());
+  auto& table = muda::runtime::cudart::ConstantSymbolTable();
+  auto it = table.find(symbol);
+  if (it == table.end()) {
+    return muda::runtime::cudart::RecordError(cudaErrorSymbolNotFound);
+  }
+  *size = it->second.size;
+  return cudaSuccess;
 }
 
 }  // extern "C"

@@ -19,10 +19,6 @@ inline constexpr std::string_view kCudaBuiltinPreamble = R"CUDA(
 #ifndef MUDA_CLANG_CUDA_PREAMBLE_CUH
 #define MUDA_CLANG_CUDA_PREAMBLE_CUH
 
-#include <cuda_runtime.h>
-#include <cstddef>
-#include <cstdint>
-
 #define __constant__ __attribute__((constant))
 #define __device__ __attribute__((device))
 #define __global__ __attribute__((global))
@@ -33,6 +29,10 @@ inline constexpr std::string_view kCudaBuiltinPreamble = R"CUDA(
 #define __forceinline__ inline __attribute__((always_inline))
 #define __noinline__ __attribute__((noinline))
 #define __restrict__ __restrict
+
+#include <cuda_runtime.h>
+#include <cstddef>
+#include <cstdint>
 
 struct half3 { __half x, y, z; };
 struct half4 { __half x, y, z, w; };
@@ -135,25 +135,46 @@ __device__ float sqrtf(float x);
 __device__ float __fsqrt_rn(float x);
 __device__ double sqrt(double x);
 __device__ float rsqrtf(float x);
+__device__ float __frsqrt_rn(float x);
 __device__ double rsqrt(double x);
+__device__ float __frcp_rn(float x);
+__device__ float __fdividef(float a, float b);
 __device__ float fabsf(float x);
 __device__ double fabs(double x);
 __device__ float fminf(float a, float b);
 __device__ double fmin(double a, double b);
 __device__ float fmaxf(float a, float b);
 __device__ double fmax(double a, double b);
+__device__ int min(int a, int b);
+__device__ unsigned int min(unsigned int a, unsigned int b);
+__device__ float min(float a, float b);
+__device__ int max(int a, int b);
+__device__ unsigned int max(unsigned int a, unsigned int b);
+__device__ float max(float a, float b);
 __device__ float expf(float x);
 __device__ float __expf(float x);
 __device__ float exp2f(float x);
+__device__ float expm1f(float x);
 __device__ float logf(float x);
 __device__ float __logf(float x);
 __device__ float log2f(float x);
+__device__ float log10f(float x);
+__device__ float log1pf(float x);
 __device__ float sinf(float x);
 __device__ float __sinf(float x);
 __device__ float cosf(float x);
 __device__ float __cosf(float x);
+__device__ void sincosf(float x, float* sptr, float* cptr);
 __device__ float tanf(float x);
 __device__ float tanhf(float x);
+__device__ float atanf(float x);
+__device__ float atan2f(float y, float x);
+__device__ float asinf(float x);
+__device__ float acosf(float x);
+__device__ float sinhf(float x);
+__device__ float coshf(float x);
+__device__ float ldexpf(float x, int exp);
+__device__ float hypotf(float x, float y);
 __device__ float powf(float x, float y);
 __device__ float floorf(float x);
 __device__ float ceilf(float x);
@@ -164,6 +185,18 @@ __device__ float truncf(float x);
 __device__ float fmodf(float x, float y);
 __device__ float copysignf(float x, float y);
 __device__ float __saturatef(float x);
+
+// Bit-cast, integer math, and read-only cache intrinsics
+__device__ int __float_as_int(float x);
+__device__ float __int_as_float(int x);
+__device__ unsigned int __float_as_uint(float x);
+__device__ float __uint_as_float(unsigned int x);
+__device__ int __mul24(int a, int b);
+__device__ unsigned int __umul24(unsigned int a, unsigned int b);
+__device__ int __mulhi(int a, int b);
+__device__ unsigned int __umulhi(unsigned int a, unsigned int b);
+template <typename T>
+__device__ T __ldg(const T* ptr);
 
 // Minimal printf declaration so AST parses and diagnoses ALY-C009 cleanly
 __device__ int printf(const char* format, ...);

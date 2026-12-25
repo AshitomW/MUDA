@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #pragma clang diagnostic push
@@ -69,6 +70,9 @@ std::string GenerateKernelStubAndLauncher(const TranslatedKernel& kernel) {
           "(dim3 __muda_grid, dim3 __muda_block, "
           "size_t __muda_shared, cudaStream_t __muda_stream";
   for (const KernelParameter& param : kernel.parameters) {
+    if (param.is_mutable_constant) {
+      continue;
+    }
     code += ", ";
     code += FormatParameterCppDeclaration(param);
   }
@@ -77,12 +81,24 @@ std::string GenerateKernelStubAndLauncher(const TranslatedKernel& kernel) {
     code += "  (void)cudaLaunchKernel(reinterpret_cast<const void*>(&__muda_host_stub_" +
             kernel.name + "), __muda_grid, __muda_block, nullptr, __muda_shared, __muda_stream);\n";
   } else {
+    for (std::size_t index = 0; index < kernel.parameters.size(); ++index) {
+      const KernelParameter& param = kernel.parameters[index];
+      if (param.is_mutable_constant) {
+        code += "  void* __muda_csym_" + std::to_string(index) +
+                " = mudaGetConstantSymbolAddress(&" + param.name + ");\n";
+      }
+    }
     code += "  void* __muda_args[" + std::to_string(kernel.parameters.size()) + "] = {";
     for (std::size_t index = 0; index < kernel.parameters.size(); ++index) {
       if (index > 0) {
         code += ", ";
       }
-      code += "const_cast<void*>(static_cast<const void*>(&" + kernel.parameters[index].name + "))";
+      if (kernel.parameters[index].is_mutable_constant) {
+        code += "&__muda_csym_" + std::to_string(index);
+      } else {
+        code += "const_cast<void*>(static_cast<const void*>(&" + kernel.parameters[index].name +
+                "))";
+      }
     }
     code += "};\n";
     code += "  (void)cudaLaunchKernel(reinterpret_cast<const void*>(&__muda_host_stub_" +
@@ -134,8 +150,21 @@ std::string GenerateEmbeddedRegistration(std::span<const TranslatedKernel> kerne
     }
   }
 
+  std::unordered_set<std::string> registered_const_syms;
+  auto emit_const_registrations = [&]() {
+    for (const TranslatedKernel& kernel : kernels) {
+      for (const KernelParameter& param : kernel.parameters) {
+        if (param.is_mutable_constant && registered_const_syms.insert(param.name).second) {
+          code += "  (void)mudaRegisterConstantSymbol(&" + param.name + ", sizeof(" + param.name +
+                  "));\n";
+        }
+      }
+    }
+  };
+
   if (!metallib_bytes.empty()) {
     code += "__attribute__((constructor)) void __muda_register_all_kernels() {\n";
+    emit_const_registrations();
     for (const TranslatedKernel& kernel : kernels) {
       const std::string& msl_entry = kernel.msl_name.empty() ? kernel.name : kernel.msl_name;
       const std::string params_ptr =
@@ -149,6 +178,7 @@ std::string GenerateEmbeddedRegistration(std::span<const TranslatedKernel> kerne
     code += "}\n";
   } else if (!msl_source.empty()) {
     code += "__attribute__((constructor)) void __muda_register_all_kernels() {\n";
+    emit_const_registrations();
     for (const TranslatedKernel& kernel : kernels) {
       const std::string& msl_entry = kernel.msl_name.empty() ? kernel.name : kernel.msl_name;
       const std::string params_ptr =
@@ -524,6 +554,22 @@ HostRewriteResult RewriteHostCudaToCppWithClang(std::string_view cuda_source,
       "using ushort = unsigned short;\n"
       "using uint = unsigned int;\n"
       "using ulong = unsigned long long;\n"
+      "#endif\n"
+      "#ifndef MUDA_HOST_DEVICE_STUBS\n#define MUDA_HOST_DEVICE_STUBS\n"
+      "namespace {\n"
+      "[[maybe_unused]] inline constexpr uint3 threadIdx{0u, 0u, 0u};\n"
+      "[[maybe_unused]] inline constexpr uint3 blockIdx{0u, 0u, 0u};\n"
+      "[[maybe_unused]] inline constexpr dim3 blockDim{1u, 1u, 1u};\n"
+      "[[maybe_unused]] inline constexpr dim3 gridDim{1u, 1u, 1u};\n"
+      "[[maybe_unused]] inline constexpr int warpSize = 32;\n"
+      "}  // namespace\n"
+      "inline void __syncthreads() {}\n"
+      "inline void __syncwarp(unsigned int = 0xFFFFFFFFu) {}\n"
+      "inline void __threadfence() {}\n"
+      "inline void __threadfence_block() {}\n"
+      "inline void __threadfence_system() {}\n"
+      "inline float __saturatef(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }\n"
+      "template <typename T> inline T __ldg(const T* p) { return *p; }\n"
       "#endif\n";
   full_cpp += body_rewritten;
   full_cpp += GenerateEmbeddedRegistration(kernels, metallib_bytes, msl_source);

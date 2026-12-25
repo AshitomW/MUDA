@@ -271,6 +271,128 @@ int main() {
     }
   }
 
+  // 1d. End-to-end GPU test for runtime-mutable __constant__ symbols (cudaMemcpyToSymbol /
+  //     cudaMemcpyFromSymbol), included CUDA header using threadIdx/make_float3/cg::sync,
+  //     multi-address-space reference overloads, __ldg, and __float_as_int/__int_as_float.
+  {
+    const std::filesystem::path adv_hdr = temp_dir.path() / "adv_cuda_math.h";
+    const std::filesystem::path adv_cu = temp_dir.path() / "adv_symbols.cu";
+    {
+      std::ofstream out(adv_hdr);
+      out << R"CUDA(
+#pragma once
+#include <cooperative_groups.h>
+#include <vector_types.h>
+namespace cg = cooperative_groups;
+__device__ inline float3 load_shifted(const float* in, cg::thread_group tile) {
+  int tid = threadIdx.x;
+  float v = __ldg(&in[tid]);
+  cg::sync(tile);
+  return make_float3(v, v + 1.0f, v + 2.0f);
+}
+)CUDA";
+    }
+    {
+      std::ofstream out(adv_cu);
+      out << R"CUDA(
+#include <cooperative_groups.h>
+#include <cuda_runtime.h>
+#include <cstdio>
+#include "adv_cuda_math.h"
+
+namespace cg = cooperative_groups;
+
+__constant__ float c_table[4];
+__constant__ float c_scale;
+
+template <typename T>
+__device__ inline void any_swap(T& a, T& b) {
+  T t = a;
+  a = b;
+  b = t;
+}
+
+__device__ float read_const_scaled(int idx) {
+  return c_table[idx & 3] * c_scale;
+}
+
+__global__ void adv_symbol_kernel(const float* in, float* out) {
+  cg::thread_block cta = cg::this_thread_block();
+  cg::thread_group tile = cg::tiled_partition(cta, 16);
+  __shared__ float s[4];
+  int tid = threadIdx.x;
+  float3 p = load_shifted(in, tile);
+  if (tid < 4) {
+    s[tid] = read_const_scaled(tid);
+  }
+  cg::sync(cta);
+  if (tid == 0) {
+    any_swap(s[0], s[1]);
+  }
+  cg::sync(cta);
+  float local_a = p.x;
+  float local_b = __int_as_float(__float_as_int(s[tid & 3]));
+  any_swap(local_a, local_b);
+  out[tid] = local_a + local_b;
+}
+
+int main() {
+  float h_table[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+  float h_scale = 2.0f;
+  float h_table_back[4] = {};
+  if (cudaMemcpyToSymbol(c_table, h_table, sizeof(h_table)) != cudaSuccess ||
+      cudaMemcpyToSymbol(c_scale, &h_scale, sizeof(h_scale)) != cudaSuccess ||
+      cudaMemcpyFromSymbol(h_table_back, c_table, sizeof(h_table_back)) != cudaSuccess) {
+    return 1;
+  }
+  if (h_table_back[2] != 30.0f) {
+    std::printf("BAD_SYM_ROUNDTRIP=%f\n", h_table_back[2]);
+    return 2;
+  }
+  float h_in[16];
+  float h_out[16] = {};
+  for (int i = 0; i < 16; ++i) h_in[i] = static_cast<float>(i);
+  float* d_in = nullptr;
+  float* d_out = nullptr;
+  if (cudaMalloc(reinterpret_cast<void**>(&d_in), sizeof(h_in)) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&d_out), sizeof(h_out)) != cudaSuccess) {
+    return 3;
+  }
+  cudaMemcpy(d_in, h_in, sizeof(h_in), cudaMemcpyHostToDevice);
+  adv_symbol_kernel<<<1, 16>>>(d_in, d_out);
+  if (cudaDeviceSynchronize() != cudaSuccess) {
+    return 4;
+  }
+  cudaMemcpy(h_out, d_out, sizeof(h_out), cudaMemcpyDeviceToHost);
+  cudaFree(d_in);
+  cudaFree(d_out);
+  // After swap(s[0], s[1]), s[0] = 40.0f, s[1] = 20.0f, s[2] = 60.0f, s[3] = 80.0f.
+  if (h_out[0] != 40.0f || h_out[1] != 21.0f || h_out[2] != 62.0f || h_out[3] != 83.0f) {
+    std::printf("BAD_ADV=%f,%f,%f,%f\n", h_out[0], h_out[1], h_out[2], h_out[3]);
+    return 5;
+  }
+  std::printf("ADV_SYMBOL_OK\n");
+  return 0;
+}
+)CUDA";
+    }
+    const std::filesystem::path adv_bin = temp_dir.path() / "adv_symbols_bin";
+    muda::compiler::CompileOptions adv_opts;
+    adv_opts.input = adv_cu;
+    adv_opts.output = adv_bin;
+    adv_opts.output_kind = muda::compiler::OutputKind::kExecutable;
+    adv_opts.include_dirs.push_back(temp_dir.path());
+    const auto adv_res = muda::compiler::Compile(adv_opts);
+    if (adv_res.status != muda::compiler::Status::kOk) {
+      std::cerr << "adv_symbols compile failed [" << adv_res.diagnostic_id()
+                << "]: " << adv_res.message() << " | " << adv_res.detail << "\n";
+      return 1;
+    }
+    if (!RunExecutableAndCheckOutput(adv_bin, "ADV_SYMBOL_OK")) {
+      return 1;
+    }
+  }
+
   if (!muda::compiler::MetalToolchainAvailable()) {
     std::cout << "skip: Metal toolchain unavailable\n";
     return 77;

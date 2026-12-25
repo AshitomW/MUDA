@@ -429,12 +429,82 @@ int main() {
   // hoisting, threadIdx/blockIdx propagation (2-level), T& refs, multi-type swap<T>, CG, macros,
   // and __saturatef/rintf/floorf.
   {
-    const char* uninit_const = "__constant__ float g_uninit[4]; __global__ void k(float* o) { o[0] = g_uninit[0]; }";
+    const char* uninit_const =
+        "__constant__ float g_uninit[4]; __global__ void k(float* o) { o[0] = g_uninit[0]; }";
     const auto uc_tr = muda::compiler::TranslateCudaToMsl(uninit_const);
-    if (uc_tr.ok() || uc_tr.detail.find("g_uninit") == std::string::npos) {
-      std::cerr << "uninitialized __constant__ should fail with detail naming g_uninit; got: "
-                << uc_tr.detail << "\n";
+    if (!uc_tr.ok() || uc_tr.msl.find("constant float* g_uninit [[buffer(") == std::string::npos) {
+      std::cerr << "uninitialized __constant__ should succeed via buffer binding; got: "
+                << uc_tr.diagnostic_id() << " " << uc_tr.detail << "\n"
+                << uc_tr.msl << "\n";
       return 1;
+    }
+    const auto uc_host =
+        muda::compiler::RewriteHostCudaToCpp(uninit_const, uc_tr.kernels, {}, uc_tr.msl);
+    if (!uc_host.ok() ||
+        uc_host.host_cpp.find("mudaRegisterConstantSymbol(&g_uninit") == std::string::npos ||
+        uc_host.host_cpp.find("mudaGetConstantSymbolAddress(&g_uninit)") == std::string::npos) {
+      std::cerr << "uninitialized __constant__ host rewrite missing symbol hooks:\n"
+                << uc_host.host_cpp << "\n";
+      return 1;
+    }
+
+    // Verify new intrinsics, vector types, warpSize, using aliases, POD struct stripping,
+    // and multi-address-space reference overloads.
+    {
+      const char* ext_src = R"CUDA(
+using Scalar = float;
+struct MyPair {
+  float a;
+  float b;
+  __host__ __device__ float sum() const { return a + b; }
+};
+template <typename T>
+__device__ inline void ref_swap(T& x, T& y) {
+  T t = x; x = y; y = t;
+}
+__global__ void ext_kernel(const float* in, float* out, uchar4* packed) {
+  __shared__ float s[4];
+  int tid = threadIdx.x;
+  Scalar v = __ldg(&in[tid]);
+  float3 p = make_float3(v, 1.0f, 2.0f);
+  float sn = 0.0f, cs = 0.0f;
+  sincosf(p.x, &sn, &cs);
+  int bits = __float_as_int(sn);
+  float back = __int_as_float(bits);
+  float angle = atan2f(sn, cs);
+  MyPair mp{back, angle};
+  s[tid & 3] = mp.sum();
+  __syncthreads();
+  ref_swap(s[0], s[1]);
+  out[tid] = s[tid & 3] + static_cast<float>(warpSize);
+  packed[tid] = make_uchar4(1, 2, 3, 4);
+}
+)CUDA";
+      const auto ext_tr = muda::compiler::TranslateCudaToMsl(ext_src);
+      if (!ext_tr.ok()) {
+        std::cerr << "extended intrinsics translation failed [" << ext_tr.diagnostic_id()
+                  << "]: " << ext_tr.detail << "\n";
+        return 1;
+      }
+      const char* ext_needles[] = {
+          "constant uint warpSize = 32u;",
+          "using Scalar = float;",
+          "threadgroup float& x",
+          "device float& x",
+          "float3(",
+          "uchar4(",
+          "as_type<int>(",
+          "as_type<float>(",
+          "atan2(",
+          "sin(__x)",
+          "cos(__x)",
+      };
+      for (const char* n : ext_needles) {
+        if (ext_tr.msl.find(n) == std::string::npos) {
+          std::cerr << "extended MSL missing '" << n << "':\n" << ext_tr.msl << "\n";
+          return 1;
+        }
+      }
     }
 
     muda::testing::ScopedTempDir hdr_dir("muda_hdr_extract_test");

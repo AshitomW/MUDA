@@ -255,6 +255,40 @@ namespace {
   return {};
 }
 
+[[nodiscard]] std::string StripDeviceQualifiersFromText(std::string_view text) {
+  std::string out(text);
+  static constexpr std::string_view kTokens[] = {
+      "__forceinline__",
+      "__noinline__",
+      "__constant__",
+      "__device__",
+      "__host__",
+  };
+  for (std::string_view tok : kTokens) {
+    std::size_t pos = 0;
+    while ((pos = out.find(tok, pos)) != std::string::npos) {
+      const bool left_ok = (pos == 0) ||
+                           (!std::isalnum(static_cast<unsigned char>(out[pos - 1])) &&
+                            out[pos - 1] != '_');
+      const std::size_t end = pos + tok.size();
+      const bool right_ok = (end == out.size()) ||
+                            (!std::isalnum(static_cast<unsigned char>(out[end])) &&
+                             out[end] != '_');
+      if (left_ok && right_ok) {
+        if (tok == "__forceinline__") {
+          out.replace(pos, tok.size(), "inline");
+          pos += 6;
+        } else {
+          out.erase(pos, tok.size());
+        }
+      } else {
+        pos = end;
+      }
+    }
+  }
+  return out;
+}
+
 [[nodiscard]] std::string CanonicalParamSignature(const clang::FunctionDecl* decl,
                                                   const clang::ASTContext& ctx) {
   std::string sig;
@@ -295,6 +329,7 @@ inline constexpr std::uint32_t kAllBuiltinFlags[] = {
 
 struct DeviceCallInfo {
   std::string mangled_name;
+  std::vector<mmir::MutableConstantBinding> mutable_constants;
   std::vector<mmir::HoistedSharedParam> hoisted_shared;
   std::uint32_t required_builtins = mmir::BuiltinFlag::kNone;
 };
@@ -449,7 +484,7 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
       clang::ASTContext& ctx, clang::Rewriter& rewriter, Fp64Policy fp64_policy,
       std::vector<mmir::SharedAllocation>* out_shared, bool allow_shared,
       const std::unordered_map<const clang::FunctionDecl*, DeviceCallInfo>* device_call_map,
-      bool* out_uses_cg)
+      bool* out_uses_cg, bool* out_uses_warp_size = nullptr)
       : ctx_(ctx),
         sm_(ctx.getSourceManager()),
         lang_opts_(ctx.getLangOpts()),
@@ -458,7 +493,8 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
         out_shared_(out_shared),
         allow_shared_(allow_shared),
         device_call_map_(device_call_map),
-        out_uses_cg_(out_uses_cg) {}
+        out_uses_cg_(out_uses_cg),
+        out_uses_warp_size_(out_uses_warp_size) {}
 
   void SeedSharedNames(const std::vector<mmir::SharedAllocation>& allocs) {
     for (const auto& a : allocs) {
@@ -643,6 +679,9 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
       *out_uses_cg_ = true;
     }
     const std::string name = val_decl->getNameAsString();
+    if (name == "warpSize" && out_uses_warp_size_ != nullptr) {
+      *out_uses_warp_size_ = true;
+    }
     const std::string_view builtin_rep = BuiltinReplacement(name);
     if (!builtin_rep.empty()) {
       ReplaceRange(expr->getSourceRange(), builtin_rep);
@@ -761,6 +800,41 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
                    "([&](auto __val) { return (__val == 0ull) ? 0 : static_cast<int>(ctz(__val) + "
                    "1u); }(" +
                        arg_text(0) + "))");
+      return !ShouldStop();
+    }
+    if (name == "__ldg" && call->getNumArgs() >= 1) {
+      ReplaceRange(call->getSourceRange(), "(*(" + arg_text(0) + "))");
+      return !ShouldStop();
+    }
+    if (name == "__fdividef" && call->getNumArgs() >= 2) {
+      ReplaceRange(call->getSourceRange(), "((" + arg_text(0) + ") / (" + arg_text(1) + "))");
+      return !ShouldStop();
+    }
+    if (name == "__frcp_rn" && call->getNumArgs() >= 1) {
+      ReplaceRange(call->getSourceRange(), "(1.0f / (" + arg_text(0) + "))");
+      return !ShouldStop();
+    }
+    if ((name == "__mul24" || name == "__umul24") && call->getNumArgs() >= 2) {
+      ReplaceRange(call->getSourceRange(), "((" + arg_text(0) + ") * (" + arg_text(1) + "))");
+      return !ShouldStop();
+    }
+    if (name == "expm1f" && call->getNumArgs() >= 1) {
+      ReplaceRange(call->getSourceRange(), "(exp(" + arg_text(0) + ") - 1.0f)");
+      return !ShouldStop();
+    }
+    if (name == "log1pf" && call->getNumArgs() >= 1) {
+      ReplaceRange(call->getSourceRange(), "log(1.0f + (" + arg_text(0) + "))");
+      return !ShouldStop();
+    }
+    if (name == "hypotf" && call->getNumArgs() >= 2) {
+      ReplaceRange(call->getSourceRange(),
+                   "length(float2(" + arg_text(0) + ", " + arg_text(1) + "))");
+      return !ShouldStop();
+    }
+    if (name == "sincosf" && call->getNumArgs() >= 3) {
+      ReplaceRange(call->getSourceRange(),
+                   "([&](float __x, auto __s, auto __c) { *__s = sin(__x); *__c = cos(__x); }(" +
+                       arg_text(0) + ", " + arg_text(1) + ", " + arg_text(2) + "))");
       return !ShouldStop();
     }
 
@@ -952,6 +1026,12 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
           }
         }
         std::string extra;
+        for (const auto& mc : info.mutable_constants) {
+          if (!extra.empty()) {
+            extra += ", ";
+          }
+          extra += mc.name;
+        }
         for (const auto& hp : info.hoisted_shared) {
           if (!extra.empty()) {
             extra += ", ";
@@ -1034,7 +1114,7 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
     }
     clang::Rewriter sub_rw(sm_, lang_opts_);
     BodyLoweringVisitor sub_visitor(ctx_, sub_rw, fp64_policy_, out_shared_, allow_shared_,
-                                    device_call_map_, out_uses_cg_);
+                                    device_call_map_, out_uses_cg_, out_uses_warp_size_);
     sub_visitor.shared_names_ = shared_names_;
     sub_visitor.TraverseStmt(expr);
     if (sub_visitor.ShouldStop()) {
@@ -1059,6 +1139,7 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
   bool allow_shared_;
   const std::unordered_map<const clang::FunctionDecl*, DeviceCallInfo>* device_call_map_;
   bool* out_uses_cg_;
+  bool* out_uses_warp_size_;
   std::unordered_set<std::string> shared_names_;
   std::vector<std::pair<unsigned, unsigned>> replaced_intervals_;
   DiagnosticCode error_ = DiagnosticCode::kOk;
@@ -1089,6 +1170,8 @@ class CallAndBuiltinScanner : public clang::RecursiveASTVisitor<CallAndBuiltinSc
       required_builtins |= mmir::BuiltinFlag::kTpt;
     } else if (name == "gridDim") {
       required_builtins |= mmir::BuiltinFlag::kTpg;
+    } else if (name == "warpSize") {
+      uses_warp_size = true;
     }
     if (const auto* vd = llvm::dyn_cast<clang::VarDecl>(val)) {
       if (vd->isFileVarDecl() && IsUserFile(sm_, vd->getLocation())) {
@@ -1183,6 +1266,7 @@ class CallAndBuiltinScanner : public clang::RecursiveASTVisitor<CallAndBuiltinSc
 
   std::uint32_t required_builtins = mmir::BuiltinFlag::kNone;
   bool uses_cg = false;
+  bool uses_warp_size = false;
   std::vector<const clang::FunctionDecl*> callees;
   std::vector<const clang::VarDecl*> referenced_globals;
   std::vector<const clang::TagDecl*> referenced_tags;
@@ -1197,14 +1281,18 @@ class CallAndBuiltinScanner : public clang::RecursiveASTVisitor<CallAndBuiltinSc
 
 class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractorVisitor> {
  public:
-  DeviceExtractorVisitor(clang::ASTContext& ctx, Fp64Policy fp64_policy, mmir::Module* out_module,
+  DeviceExtractorVisitor(clang::ASTContext& ctx, Fp64Policy fp64_policy, std::string_view full_source,
+                         mmir::Module* out_module,
                          std::vector<std::pair<unsigned, unsigned>>* out_device_ranges)
       : ctx_(ctx),
         sm_(ctx.getSourceManager()),
         lang_opts_(ctx.getLangOpts()),
         fp64_policy_(fp64_policy),
+        full_source_(full_source),
         module_(out_module),
-        device_ranges_(out_device_ranges) {}
+        device_ranges_(out_device_ranges),
+        source_has_symbol_api_(full_source.find("cudaMemcpyToSymbol") != std::string_view::npos ||
+                               full_source.find("cudaGetSymbolAddress") != std::string_view::npos) {}
 
   [[nodiscard]] DiagnosticCode error() const noexcept { return error_; }
   [[nodiscard]] const std::string& error_detail() const noexcept { return error_detail_; }
@@ -1228,6 +1316,29 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
     return true;
   }
 
+  bool VisitTypedefNameDecl(clang::TypedefNameDecl* decl) {
+    if (decl == nullptr || !IsFromMainFile(sm_, decl->getLocation())) {
+      return true;
+    }
+    if (!decl->getDeclContext()->isTranslationUnit()) {
+      return true;
+    }
+    const std::string name = decl->getNameAsString();
+    if (name == "uchar" || name == "ushort" || name == "uint" || name == "ulong") {
+      return true;
+    }
+    if (decl->getUnderlyingType()->isFunctionPointerType()) {
+      return true;
+    }
+    if (auto dt = ResolveQualType(decl->getUnderlyingType(), ctx_)) {
+      if (dt->scalar == ScalarType::kFloat64 && fp64_policy_ == Fp64Policy::kOff) {
+        return true;
+      }
+      module_->type_decls.push_back("using " + name + " = " + std::string(MslTypeName(*dt)) + ";");
+    }
+    return true;
+  }
+
   bool VisitVarDecl(clang::VarDecl* decl) {
     if (error_ != DiagnosticCode::kOk || decl == nullptr || !decl->isFileVarDecl() ||
         !IsUserFile(sm_, decl->getLocation())) {
@@ -1239,17 +1350,20 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
       return false;
     }
     if (decl->hasAttr<clang::CUDAConstantAttr>()) {
+      const bool needs_mutable =
+          !decl->hasInit() ||
+          (source_has_symbol_api_ &&
+           full_source_.find(decl->getNameAsString()) != std::string_view::npos);
+      if (needs_mutable) {
+        mmir::MutableConstantBinding mc;
+        if (BuildMutableConstantBinding(decl, &mc)) {
+          mutable_constant_map_[decl->getCanonicalDecl()] = std::move(mc);
+        }
+        return error_ == DiagnosticCode::kOk;
+      }
       if (!IsFromMainFile(sm_, decl->getLocation())) {
         constant_candidates_[decl->getCanonicalDecl()] = decl;
         return true;
-      }
-      if (!decl->hasInit()) {
-        // shortcut: read-only initialized __constant__ only; add constant-buffer binding if
-        // cudaMemcpyToSymbol is needed
-        SetError(DiagnosticCode::kUnsupportedConstruct, decl->getLocation(),
-                 "uninitialized __constant__ variable '" + decl->getNameAsString() +
-                     "' requires runtime constant-memory binding (not yet supported)");
-        return false;
       }
       if (!EmitConstantGlobalDecl(decl)) {
         return false;
@@ -1360,6 +1474,9 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
       if (ks.scan.uses_cg) {
         module_->uses_cooperative_groups = true;
       }
+      if (ks.scan.uses_warp_size) {
+        module_->uses_warp_size = true;
+      }
       for (const clang::FunctionDecl* c : ks.scan.callees) {
         if (collected_devices_.contains(c) && active_devices.insert(c).second) {
           work.push(c);
@@ -1372,6 +1489,9 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
       const auto& ds = device_scans.at(cur);
       if (ds.scan.uses_cg) {
         module_->uses_cooperative_groups = true;
+      }
+      if (ds.scan.uses_warp_size) {
+        module_->uses_warp_size = true;
       }
       for (const clang::FunctionDecl* c : ds.scan.callees) {
         if (collected_devices_.contains(c) && active_devices.insert(c).second) {
@@ -1388,6 +1508,9 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
         if (active_devices.insert(canon).second) {
           if (device_scans.at(canon).scan.uses_cg) {
             module_->uses_cooperative_groups = true;
+          }
+          if (device_scans.at(canon).scan.uses_warp_size) {
+            module_->uses_warp_size = true;
           }
         }
       }
@@ -1406,7 +1529,8 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
       if (ResolveCudaType(def->getNameAsString()).has_value()) {
         return;
       }
-      std::string text = GetSourceTextForRange(sm_, lang_opts_, def->getSourceRange());
+      std::string text =
+          StripDeviceQualifiersFromText(GetSourceTextForRange(sm_, lang_opts_, def->getSourceRange()));
       if (!text.empty()) {
         if (text.back() != ';') {
           text.push_back(';');
@@ -1417,17 +1541,14 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
 
     auto maybe_emit_globals = [&](const std::vector<const clang::VarDecl*>& refs) -> bool {
       for (const clang::VarDecl* gv : refs) {
+        if (mutable_constant_map_.contains(gv)) {
+          continue;
+        }
         const auto it = constant_candidates_.find(gv);
         if (it == constant_candidates_.end()) {
           continue;
         }
         clang::VarDecl* vd = it->second;
-        if (vd->hasAttr<clang::CUDAConstantAttr>() && !vd->hasInit()) {
-          SetError(DiagnosticCode::kUnsupportedConstruct, vd->getLocation(),
-                   "uninitialized __constant__ variable '" + vd->getNameAsString() +
-                       "' requires runtime constant-memory binding");
-          return false;
-        }
         if (!EmitConstantGlobalDecl(vd)) {
           return false;
         }
@@ -1477,13 +1598,30 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
       }
     }
 
-    // 5. Fixed-point propagation of required_builtins and hoisted_shared.
+    // 5. Fixed-point propagation of mutable_constants, required_builtins, and hoisted_shared.
+    auto append_unique_mc = [](std::vector<mmir::MutableConstantBinding>* dst,
+                               const mmir::MutableConstantBinding& src) -> bool {
+      for (const auto& existing : *dst) {
+        if (existing.name == src.name) {
+          return false;
+        }
+      }
+      dst->push_back(src);
+      return true;
+    };
+
     std::unordered_map<const clang::FunctionDecl*, DeviceCallInfo> device_call_map;
     for (const clang::FunctionDecl* dc : topo_devices) {
       const auto& rec = device_scans.at(dc);
       DeviceCallInfo info;
       info.mangled_name = rec.mangled_name;
       info.required_builtins = rec.scan.required_builtins;
+      for (const clang::VarDecl* gv : rec.scan.referenced_globals) {
+        const auto mit = mutable_constant_map_.find(gv);
+        if (mit != mutable_constant_map_.end()) {
+          (void)append_unique_mc(&info.mutable_constants, mit->second);
+        }
+      }
       for (const auto& sa : rec.scan.shared_allocs) {
         mmir::HoistedSharedParam hp;
         hp.mangled_name = "__muda_smem_" + rec.mangled_name + "_" + sa.name;
@@ -1524,6 +1662,11 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
           if (merged != caller_info.required_builtins) {
             caller_info.required_builtins = merged;
             changed = true;
+          }
+          for (const auto& mc : callee_info.mutable_constants) {
+            if (append_unique_mc(&caller_info.mutable_constants, mc)) {
+              changed = true;
+            }
           }
           for (const auto& hp : callee_info.hoisted_shared) {
             if (append_unique_hoisted(&caller_info.hoisted_shared, hp)) {
@@ -1582,6 +1725,7 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
         return error_;
       }
 
+      dev_fn.mutable_constants = info.mutable_constants;
       dev_fn.shared_allocations = rec.scan.shared_allocs;
       dev_fn.hoisted_shared = info.hoisted_shared;
       dev_fn.required_builtins = info.required_builtins;
@@ -1639,15 +1783,37 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
       }
 
       kernel_fn.required_builtins = rec.scan.required_builtins;
+      for (const clang::VarDecl* gv : rec.scan.referenced_globals) {
+        const auto mit = mutable_constant_map_.find(gv);
+        if (mit != mutable_constant_map_.end()) {
+          (void)append_unique_mc(&kernel_fn.mutable_constants, mit->second);
+        }
+      }
       for (const clang::FunctionDecl* c : rec.scan.callees) {
         const auto cit = device_call_map.find(c);
         if (cit == device_call_map.end()) {
           continue;
         }
         kernel_fn.required_builtins |= cit->second.required_builtins;
+        for (const auto& mc : cit->second.mutable_constants) {
+          (void)append_unique_mc(&kernel_fn.mutable_constants, mc);
+        }
         for (const auto& hp : cit->second.hoisted_shared) {
           (void)append_unique_hoisted(&kernel_fn.hoisted_shared, hp);
         }
+      }
+      for (const auto& mc : kernel_fn.mutable_constants) {
+        KernelParameter mp;
+        mp.name = mc.name;
+        mp.type = mc.element_type;
+        mp.custom_type_name = mc.custom_type_name;
+        mp.binding_kind = ParameterBindingKind::kBufferPointer;
+        mp.address_space = AddressSpace::kConstant;
+        mp.access = AccessQualifier::kReadOnly;
+        mp.is_mutable_constant = true;
+        mp.is_reference = !mc.is_array;
+        mp.buffer_index = kernel_fn.parameters.size();
+        kernel_fn.parameters.push_back(std::move(mp));
       }
 
       const DiagnosticCode body_err =
@@ -1669,6 +1835,38 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
       error_ = code;
       error_detail_ = FormatLocDetail(sm_, loc, msg);
     }
+  }
+
+  bool BuildMutableConstantBinding(const clang::VarDecl* decl,
+                                   mmir::MutableConstantBinding* out) {
+    const clang::QualType raw_ty = decl->getType().getUnqualifiedType();
+    clang::QualType elem_qt = raw_ty;
+    bool is_array = false;
+    if (const auto* arr = ctx_.getAsConstantArrayType(raw_ty)) {
+      elem_qt = arr->getElementType().getUnqualifiedType();
+      is_array = true;
+    }
+    out->name = decl->getNameAsString();
+    out->is_array = is_array;
+    out->byte_size = static_cast<std::size_t>(ctx_.getTypeSizeInChars(raw_ty).getQuantity());
+    const auto dt = ResolveQualType(elem_qt, ctx_);
+    if (dt.has_value()) {
+      if (dt->scalar == ScalarType::kFloat64 && fp64_policy_ == Fp64Policy::kOff) {
+        SetError(DiagnosticCode::kNativeFp64Unsupported, decl->getLocation(),
+                 "__constant__ double variable '" + out->name + "' requires --muda-fp64");
+        return false;
+      }
+      out->element_type = *dt;
+    } else {
+      std::string custom = ResolveCustomMslType(elem_qt, ctx_, &module_->uses_cooperative_groups);
+      if (custom.empty()) {
+        SetError(DiagnosticCode::kUnsupportedConstruct, decl->getLocation(),
+                 "unsupported __constant__ type for '" + out->name + "'");
+        return false;
+      }
+      out->custom_type_name = std::move(custom);
+    }
+    return true;
   }
 
   bool EmitConstantGlobalDecl(clang::VarDecl* decl) {
@@ -1917,7 +2115,7 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
     std::vector<mmir::SharedAllocation>* sink =
         collect_shared ? shared_list : &dummy_shared;
     BodyLoweringVisitor visitor(ctx_, rewriter, fp64_policy_, sink, allow_shared, device_call_map,
-                                &module_->uses_cooperative_groups);
+                                &module_->uses_cooperative_groups, &module_->uses_warp_size);
     if (shared_list != nullptr) {
       visitor.SeedSharedNames(*shared_list);
     }
@@ -1949,11 +2147,14 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
   clang::SourceManager& sm_;
   const clang::LangOptions& lang_opts_;
   Fp64Policy fp64_policy_;
+  std::string_view full_source_;
   mmir::Module* module_;
   std::vector<std::pair<unsigned, unsigned>>* device_ranges_;
+  bool source_has_symbol_api_ = false;
   std::unordered_set<std::string> seen_fn_keys_;
   std::unordered_set<const clang::VarDecl*> emitted_constants_;
   std::unordered_map<const clang::VarDecl*, clang::VarDecl*> constant_candidates_;
+  std::unordered_map<const clang::VarDecl*, mmir::MutableConstantBinding> mutable_constant_map_;
   std::vector<clang::FunctionDecl*> collected_kernels_;
   std::unordered_map<const clang::FunctionDecl*, clang::FunctionDecl*> collected_devices_;
   std::vector<clang::FunctionDecl*> collected_device_order_;
@@ -1963,10 +2164,11 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
 
 class DeviceExtractorConsumer : public clang::ASTConsumer {
  public:
-  DeviceExtractorConsumer(clang::ASTContext& ctx, Fp64Policy fp64_policy, mmir::Module* out_module,
+  DeviceExtractorConsumer(clang::ASTContext& ctx, Fp64Policy fp64_policy,
+                          std::string_view full_source, mmir::Module* out_module,
                           std::vector<std::pair<unsigned, unsigned>>* out_device_ranges,
                           DiagnosticCode* out_error, std::string* out_error_detail)
-      : visitor_(ctx, fp64_policy, out_module, out_device_ranges),
+      : visitor_(ctx, fp64_policy, full_source, out_module, out_device_ranges),
         out_error_(out_error),
         out_error_detail_(out_error_detail) {}
 
@@ -1986,10 +2188,12 @@ class DeviceExtractorConsumer : public clang::ASTConsumer {
 
 class DeviceExtractorAction : public clang::ASTFrontendAction {
  public:
-  DeviceExtractorAction(Fp64Policy fp64_policy, mmir::Module* out_module,
+  DeviceExtractorAction(Fp64Policy fp64_policy, std::string_view full_source,
+                        mmir::Module* out_module,
                         std::vector<std::pair<unsigned, unsigned>>* out_device_ranges,
                         DiagnosticCode* out_error, std::string* out_error_detail)
       : fp64_policy_(fp64_policy),
+        full_source_(full_source),
         module_(out_module),
         device_ranges_(out_device_ranges),
         out_error_(out_error),
@@ -2000,12 +2204,13 @@ class DeviceExtractorAction : public clang::ASTFrontendAction {
     compiler.getPreprocessor().addPPCallbacks(std::make_unique<UserMacroCollector>(
         compiler.getSourceManager(), compiler.getLangOpts(), &module_->macro_defs));
     return std::make_unique<DeviceExtractorConsumer>(compiler.getASTContext(), fp64_policy_,
-                                                     module_, device_ranges_, out_error_,
-                                                     out_error_detail_);
+                                                     full_source_, module_, device_ranges_,
+                                                     out_error_, out_error_detail_);
   }
 
  private:
   Fp64Policy fp64_policy_;
+  std::string_view full_source_;
   mmir::Module* module_;
   std::vector<std::pair<unsigned, unsigned>>* device_ranges_;
   DiagnosticCode* out_error_;
@@ -2024,7 +2229,7 @@ TranslationResult TranslateCudaToMslWithClang(std::string_view source,
   std::string extract_detail;
   std::vector<std::pair<unsigned, unsigned>> device_ranges;
   std::vector<ClangErrorDiagnostic> errors;
-  auto action = std::make_unique<DeviceExtractorAction>(options.fp64_policy, &module,
+  auto action = std::make_unique<DeviceExtractorAction>(options.fp64_policy, source, &module,
                                                         &device_ranges, &extract_error,
                                                         &extract_detail);
   (void)RunClangFrontendAction(source, /*device_only=*/true, std::move(action), &errors, options);

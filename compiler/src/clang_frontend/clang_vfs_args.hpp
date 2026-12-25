@@ -64,7 +64,7 @@ namespace muda::compiler::clang_frontend {
 [[nodiscard]] inline std::vector<std::string> BuildClangCudaArgs(
     bool device_only, const TranslationOptions& options = {}) {
   std::vector<std::string> args = {
-      "muda-clang",
+      "clang++",
       "-x",
       "cuda",
       device_only ? "--cuda-device-only" : "--cuda-host-only",
@@ -73,6 +73,7 @@ namespace muda::compiler::clang_frontend {
       "-nocudainc",
       "-std=c++20",
       "-fsyntax-only",
+      "-ferror-limit=0",
       "-w",
       "-Wno-everything",
       "-Xclang",
@@ -90,6 +91,14 @@ namespace muda::compiler::clang_frontend {
 #ifdef MUDA_CLANG_CXX_INCLUDE_DIR
   args.emplace_back("-isystem");
   args.emplace_back(MUDA_CLANG_CXX_INCLUDE_DIR);
+#endif
+#ifdef MUDA_CLANG_RESOURCE_DIR
+  args.emplace_back("-isystem");
+  args.emplace_back(std::string(MUDA_CLANG_RESOURCE_DIR) + "/include");
+#endif
+#ifdef MUDA_MACOS_SDK_PATH
+  args.emplace_back("-isystem");
+  args.emplace_back(std::string(MUDA_MACOS_SDK_PATH) + "/usr/include");
 #endif
 #ifdef MUDA_DEFAULT_RUNTIME_INCLUDE_DIR
   args.emplace_back("-isystem");

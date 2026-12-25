@@ -23,10 +23,10 @@ struct BuiltinMappingEntry {
   std::string_view msl_replacement;
 };
 
-extern const std::array<TypeMappingEntry, 49> kTypeTable;
+extern const std::array<TypeMappingEntry, 61> kTypeTable;
 extern const std::array<TypeMappingEntry, 4> kFloatTypeTable;
 extern const std::array<BuiltinMappingEntry, 4> kBuiltinTable;
-extern const std::array<BuiltinMappingEntry, 58> kMathIntrinsicTable;
+extern const std::array<BuiltinMappingEntry, 91> kMathIntrinsicTable;
 extern const std::array<std::string_view, 4> kUnsupportedConstructs;
 
 [[nodiscard]] std::optional<DataType> ResolveCudaType(std::string_view spelling) noexcept;

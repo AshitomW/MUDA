@@ -42,6 +42,14 @@ struct HoistedSharedParam {
   bool is_own = false;
 };
 
+struct MutableConstantBinding {
+  std::string name;
+  DataType element_type = {ScalarType::kFloat32, VectorWidth::k1};
+  std::string custom_type_name;
+  std::size_t byte_size = 0;
+  bool is_array = false;
+};
+
 struct DeviceFunction {
   std::string name;
   std::string template_base_name;
@@ -50,6 +58,7 @@ struct DeviceFunction {
   std::string custom_return_type;
   bool returns_void = false;
   std::vector<KernelParameter> parameters;
+  std::vector<MutableConstantBinding> mutable_constants;
   std::vector<SharedAllocation> shared_allocations;
   std::vector<HoistedSharedParam> hoisted_shared;
   std::uint32_t required_builtins = BuiltinFlag::kNone;
@@ -62,6 +71,7 @@ struct KernelFunction {
   std::string template_base_name;
   std::vector<std::string> template_prologue;
   std::vector<KernelParameter> parameters;
+  std::vector<MutableConstantBinding> mutable_constants;
   std::vector<SharedAllocation> shared_allocations;
   std::vector<HoistedSharedParam> hoisted_shared;
   std::uint32_t required_builtins = BuiltinFlag::kNone;
@@ -86,6 +96,7 @@ struct Module {
   std::vector<DeviceFunction> device_functions;
   std::vector<KernelFunction> kernels;
   bool uses_cooperative_groups = false;
+  bool uses_warp_size = false;
   Fp64Policy fp64_policy = Fp64Policy::kOff;
 };
 

@@ -339,6 +339,14 @@ cudaError_t mudaRegisterKernelFromData(const void* hostFunc, const void* metalli
 cudaError_t mudaRegisterKernelFromSource(const void* hostFunc, const char* mslSource,
                                          size_t mslLength, const char* kernelName,
                                          const mudaKernelParamDesc* params, size_t paramCount);
+cudaError_t mudaRegisterConstantSymbol(const void* hostSymbol, size_t size);
+void* mudaGetConstantSymbolAddress(const void* hostSymbol);
+cudaError_t mudaMemcpyToSymbolImpl(const void* symbol, const void* src, size_t count, size_t offset,
+                                   cudaMemcpyKind kind, cudaStream_t stream);
+cudaError_t mudaMemcpyFromSymbolImpl(void* dst, const void* symbol, size_t count, size_t offset,
+                                     cudaMemcpyKind kind, cudaStream_t stream);
+cudaError_t mudaGetSymbolAddressImpl(void** devPtr, const void* symbol);
+cudaError_t mudaGetSymbolSizeImpl(size_t* size, const void* symbol);
 #ifdef __cplusplus
 cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void** args,
                              size_t sharedMem = 0, cudaStream_t stream = nullptr);
@@ -393,4 +401,44 @@ const char* cudaGetErrorString(cudaError_t error);
 
 #ifdef __cplusplus
 }  // extern "C"
+
+template <typename T>
+inline cudaError_t cudaMemcpyToSymbol(const T& symbol, const void* src, size_t count,
+                                      size_t offset = 0,
+                                      cudaMemcpyKind kind = cudaMemcpyHostToDevice) {
+  return mudaMemcpyToSymbolImpl(&symbol, src, count, offset, kind, nullptr);
+}
+
+template <typename T>
+inline cudaError_t cudaMemcpyToSymbolAsync(const T& symbol, const void* src, size_t count,
+                                           size_t offset = 0,
+                                           cudaMemcpyKind kind = cudaMemcpyHostToDevice,
+                                           cudaStream_t stream = nullptr) {
+  return mudaMemcpyToSymbolImpl(&symbol, src, count, offset, kind, stream);
+}
+
+template <typename T>
+inline cudaError_t cudaMemcpyFromSymbol(void* dst, const T& symbol, size_t count,
+                                        size_t offset = 0,
+                                        cudaMemcpyKind kind = cudaMemcpyDeviceToHost) {
+  return mudaMemcpyFromSymbolImpl(dst, &symbol, count, offset, kind, nullptr);
+}
+
+template <typename T>
+inline cudaError_t cudaMemcpyFromSymbolAsync(void* dst, const T& symbol, size_t count,
+                                             size_t offset = 0,
+                                             cudaMemcpyKind kind = cudaMemcpyDeviceToHost,
+                                             cudaStream_t stream = nullptr) {
+  return mudaMemcpyFromSymbolImpl(dst, &symbol, count, offset, kind, stream);
+}
+
+template <typename T>
+inline cudaError_t cudaGetSymbolAddress(void** devPtr, const T& symbol) {
+  return mudaGetSymbolAddressImpl(devPtr, &symbol);
+}
+
+template <typename T>
+inline cudaError_t cudaGetSymbolSize(size_t* size, const T& symbol) {
+  return mudaGetSymbolSizeImpl(size, &symbol);
+}
 #endif

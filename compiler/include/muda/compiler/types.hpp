@@ -280,13 +280,13 @@ enum class DiagnosticCode : std::uint8_t {
     case ScalarType::kBool:
       return type.width == VectorWidth::k1 ? "bool" : "";
     case ScalarType::kInt8:
-      return type.width == VectorWidth::k1 ? "char" : "";
+      return SelectVectorSpelling(type.width, "char", "char2", "char3", "char4");
     case ScalarType::kUInt8:
-      return type.width == VectorWidth::k1 ? "uchar" : "";
+      return SelectVectorSpelling(type.width, "uchar", "uchar2", "uchar3", "uchar4");
     case ScalarType::kInt16:
-      return type.width == VectorWidth::k1 ? "short" : "";
+      return SelectVectorSpelling(type.width, "short", "short2", "short3", "short4");
     case ScalarType::kUInt16:
-      return type.width == VectorWidth::k1 ? "ushort" : "";
+      return SelectVectorSpelling(type.width, "ushort", "ushort2", "ushort3", "ushort4");
     case ScalarType::kInt32:
       return SelectVectorSpelling(type.width, "int", "int2", "int3", "int4");
     case ScalarType::kUInt32:
@@ -311,13 +311,13 @@ enum class DiagnosticCode : std::uint8_t {
     case ScalarType::kBool:
       return type.width == VectorWidth::k1 ? "bool" : "";
     case ScalarType::kInt8:
-      return type.width == VectorWidth::k1 ? "signed char" : "";
+      return SelectVectorSpelling(type.width, "signed char", "char2", "char3", "char4");
     case ScalarType::kUInt8:
-      return type.width == VectorWidth::k1 ? "unsigned char" : "";
+      return SelectVectorSpelling(type.width, "unsigned char", "uchar2", "uchar3", "uchar4");
     case ScalarType::kInt16:
-      return type.width == VectorWidth::k1 ? "short" : "";
+      return SelectVectorSpelling(type.width, "short", "short2", "short3", "short4");
     case ScalarType::kUInt16:
-      return type.width == VectorWidth::k1 ? "unsigned short" : "";
+      return SelectVectorSpelling(type.width, "unsigned short", "ushort2", "ushort3", "ushort4");
     case ScalarType::kInt32:
       return SelectVectorSpelling(type.width, "int", "int2", "int3", "int4");
     case ScalarType::kUInt32:
