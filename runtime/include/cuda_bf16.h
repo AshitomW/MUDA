@@ -22,7 +22,13 @@ using nv_bfloat16 = __nv_bfloat16;
 using nv_bfloat162 = __nv_bfloat162;
 #endif
 
-static inline __nv_bfloat16 __float2bfloat16(float value) {
+#if defined(__CUDACC__) || defined(__CUDA__)
+#define MUDA_BF16_HD __host__ __device__
+#else
+#define MUDA_BF16_HD
+#endif
+
+MUDA_BF16_HD static inline __nv_bfloat16 __float2bfloat16(float value) {
   std::uint32_t bits = 0;
   std::memcpy(&bits, &value, sizeof(bits));
   // Round-to-nearest-even from IEEE 754 FP32 to BF16
@@ -33,21 +39,23 @@ static inline __nv_bfloat16 __float2bfloat16(float value) {
   return out;
 }
 
-static inline float __bfloat162float(__nv_bfloat16 value) {
+MUDA_BF16_HD static inline float __bfloat162float(__nv_bfloat16 value) {
   const std::uint32_t bits = static_cast<std::uint32_t>(value.x) << 16u;
   float out = 0.0f;
   std::memcpy(&out, &bits, sizeof(out));
   return out;
 }
 
-static inline __nv_bfloat162 __floats2bfloat162_rn(float a, float b) {
+MUDA_BF16_HD static inline __nv_bfloat162 __floats2bfloat162_rn(float a, float b) {
   __nv_bfloat162 out;
   out.x = __float2bfloat16(a);
   out.y = __float2bfloat16(b);
   return out;
 }
 
-static inline __nv_bfloat162 __float2bfloat162_rn(float a) {
+MUDA_BF16_HD static inline __nv_bfloat162 __float2bfloat162_rn(float a) {
   return __floats2bfloat162_rn(a, a);
 }
+
+#undef MUDA_BF16_HD
 

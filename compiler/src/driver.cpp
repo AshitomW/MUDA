@@ -35,10 +35,11 @@ namespace {
 
 std::atomic<std::uint64_t> g_temp_counter{0};
 
-CompileResult Failure(DiagnosticCode code) noexcept {
+CompileResult Failure(DiagnosticCode code, std::string detail = {}) noexcept {
   CompileResult result;
   result.status = Status::kError;
   result.code = code;
+  result.detail = std::move(detail);
   return result;
 }
 
@@ -416,7 +417,15 @@ std::vector<std::string> BuildHostCompilerArgs(const CompileOptions& options,
                                                OutputKind output_kind,
                                                const IntermediateArtifacts& artifacts,
                                                const std::filesystem::path& output) {
-  std::vector<std::string> host_args = {"xcrun", "clang++", "-std=c++20"};
+  std::vector<std::string> host_args = {
+      "xcrun",
+      "clang++",
+      "-std=c++20",
+      "-D__host__=",
+      "-D__device__=",
+      "-D__constant__=",
+      "-D__forceinline__=inline",
+  };
   if (options.optimization == OptimizationLevel::kFast) {
     host_args.emplace_back("-Ofast");
   } else {
@@ -547,7 +556,7 @@ CompileResult Compile(const CompileOptions& options) {
     translation = TranslateCudaToMsl(source, trans_options);
   }
   if (!translation.ok()) {
-    return Failure(translation.code);
+    return Failure(translation.code, translation.detail);
   }
 
   if (options.print_metadata) {

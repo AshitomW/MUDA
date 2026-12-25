@@ -21,6 +21,10 @@ struct KernelParameter {
   AddressSpace address_space = AddressSpace::kConstant;
   AccessQualifier access = AccessQualifier::kReadOnly;
   std::size_t buffer_index = 0;
+  bool is_reference = false;
+  bool is_mutable_constant = false;
+  std::string custom_type_name;
+  std::size_t custom_byte_size = 0;
 
   [[nodiscard]] constexpr bool is_pointer() const noexcept {
     return binding_kind == ParameterBindingKind::kBufferPointer;
@@ -30,16 +34,22 @@ struct KernelParameter {
     return access == AccessQualifier::kReadOnly;
   }
 
-  [[nodiscard]] constexpr std::string_view metal_type() const noexcept { return MslTypeName(type); }
+  [[nodiscard]] constexpr std::string_view metal_type() const noexcept {
+    return custom_type_name.empty() ? MslTypeName(type) : std::string_view(custom_type_name);
+  }
 
   [[nodiscard]] constexpr std::size_t byte_size() const noexcept {
-    return is_pointer() ? sizeof(void*) : ByteSize(type);
+    if (is_pointer()) {
+      return sizeof(void*);
+    }
+    return custom_byte_size > 0 ? custom_byte_size : ByteSize(type);
   }
 };
 
 struct TranslatedKernel {
   std::string name;
   std::string msl_name;
+  std::string template_base_name;
   std::vector<KernelParameter> parameters;
   std::size_t static_shared_memory_bytes = 0;
   bool uses_dynamic_shared_memory = false;
@@ -48,6 +58,7 @@ struct TranslatedKernel {
 
 struct TranslationResult {
   DiagnosticCode code = DiagnosticCode::kMissingGlobalKernel;
+  std::string detail;
   TranslatedKernel kernel;
   std::vector<TranslatedKernel> kernels;
   std::string msl;

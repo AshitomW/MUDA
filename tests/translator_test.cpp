@@ -385,25 +385,230 @@ int main() {
     }
   }
 
-  // Test templated __global__ kernel rejected explicitly
+  // Test templated __global__ kernel monomorphization (type and non-type template args)
   {
     const char* tmpl_src = R"CUDA(
-template <typename T>
-__global__ void tmpl_k(T* out) { out[0] = 0; }
+template <typename T, int TILE>
+__global__ void tmpl_k(T* out) {
+  __shared__ T smem[TILE];
+  smem[threadIdx.x] = static_cast<T>(TILE);
+  __syncthreads();
+  out[threadIdx.x] = smem[threadIdx.x];
+}
 int main() {
-  float* p = nullptr;
-  tmpl_k<float><<<1, 1>>>(p);
+  float* pf = nullptr;
+  int* pi = nullptr;
+  tmpl_k<float, 32><<<1, 32>>>(pf);
+  tmpl_k<int, 16><<<1, 16>>>(pi);
   return 0;
 }
 )CUDA";
     const auto tmpl_tr = muda::compiler::TranslateCudaToMsl(tmpl_src);
-    if (tmpl_tr.ok() || tmpl_tr.code != muda::compiler::DiagnosticCode::kUnsupportedConstruct) {
-      std::cerr << "templated __global__ kernel should be rejected with kUnsupportedConstruct\n";
+    if (!tmpl_tr.ok() || tmpl_tr.kernels.size() != 2 ||
+        tmpl_tr.msl.find("kernel void tmpl_k__float__32(") == std::string::npos ||
+        tmpl_tr.msl.find("kernel void tmpl_k__int__16(") == std::string::npos ||
+        tmpl_tr.msl.find("using T = float;") == std::string::npos ||
+        tmpl_tr.msl.find("constexpr int TILE = 32;") == std::string::npos ||
+        tmpl_tr.msl.find("constexpr int TILE = 16;") == std::string::npos) {
+      std::cerr << "templated __global__ monomorphization failed [" << tmpl_tr.diagnostic_id()
+                << "]: " << tmpl_tr.error() << " | " << tmpl_tr.detail << "\n"
+                << tmpl_tr.msl << "\n";
+      return 1;
+    }
+    const auto tmpl_host =
+        muda::compiler::RewriteHostCudaToCpp(tmpl_src, tmpl_tr.kernels, {}, tmpl_tr.msl);
+    if (!tmpl_host.ok() ||
+        tmpl_host.host_cpp.find("__muda_launch_tmpl_k__float__32(") == std::string::npos ||
+        tmpl_host.host_cpp.find("__muda_launch_tmpl_k__int__16(") == std::string::npos) {
+      std::cerr << "templated __global__ host rewrite failed:\n" << tmpl_host.host_cpp << "\n";
       return 1;
     }
   }
 
-  // Test kernel syntax error rejected
+  // Test __constant__ globals, uninitialized __constant__ rejection detail, __device__ __shared__
+  // hoisting, threadIdx/blockIdx propagation (2-level), T& refs, multi-type swap<T>, CG, macros,
+  // and __saturatef/rintf/floorf.
+  {
+    const char* uninit_const =
+        "__constant__ float g_uninit[4]; __global__ void k(float* o) { o[0] = g_uninit[0]; }";
+    const auto uc_tr = muda::compiler::TranslateCudaToMsl(uninit_const);
+    if (!uc_tr.ok() || uc_tr.msl.find("constant float* g_uninit [[buffer(") == std::string::npos) {
+      std::cerr << "uninitialized __constant__ should succeed via buffer binding; got: "
+                << uc_tr.diagnostic_id() << " " << uc_tr.detail << "\n"
+                << uc_tr.msl << "\n";
+      return 1;
+    }
+    const auto uc_host =
+        muda::compiler::RewriteHostCudaToCpp(uninit_const, uc_tr.kernels, {}, uc_tr.msl);
+    if (!uc_host.ok() ||
+        uc_host.host_cpp.find("mudaRegisterConstantSymbol(&g_uninit") == std::string::npos ||
+        uc_host.host_cpp.find("mudaGetConstantSymbolAddress(&g_uninit)") == std::string::npos) {
+      std::cerr << "uninitialized __constant__ host rewrite missing symbol hooks:\n"
+                << uc_host.host_cpp << "\n";
+      return 1;
+    }
+
+    // Verify new intrinsics, vector types, warpSize, using aliases, POD struct stripping,
+    // and multi-address-space reference overloads.
+    {
+      const char* ext_src = R"CUDA(
+using Scalar = float;
+struct MyPair {
+  float a;
+  float b;
+  __host__ __device__ float sum() const { return a + b; }
+};
+template <typename T>
+__device__ inline void ref_swap(T& x, T& y) {
+  T t = x; x = y; y = t;
+}
+__global__ void ext_kernel(const float* in, float* out, uchar4* packed) {
+  __shared__ float s[4];
+  int tid = threadIdx.x;
+  Scalar v = __ldg(&in[tid]);
+  float3 p = make_float3(v, 1.0f, 2.0f);
+  float sn = 0.0f, cs = 0.0f;
+  sincosf(p.x, &sn, &cs);
+  int bits = __float_as_int(sn);
+  float back = __int_as_float(bits);
+  float angle = atan2f(sn, cs);
+  MyPair mp{back, angle};
+  s[tid & 3] = mp.sum();
+  __syncthreads();
+  ref_swap(s[0], s[1]);
+  out[tid] = s[tid & 3] + static_cast<float>(warpSize);
+  packed[tid] = make_uchar4(1, 2, 3, 4);
+}
+)CUDA";
+      const auto ext_tr = muda::compiler::TranslateCudaToMsl(ext_src);
+      if (!ext_tr.ok()) {
+        std::cerr << "extended intrinsics translation failed [" << ext_tr.diagnostic_id()
+                  << "]: " << ext_tr.detail << "\n";
+        return 1;
+      }
+      const char* ext_needles[] = {
+          "constant uint warpSize = 32u;",
+          "using Scalar = float;",
+          "threadgroup float& x",
+          "device float& x",
+          "float3(",
+          "uchar4(",
+          "as_type<int>(",
+          "as_type<float>(",
+          "atan2(",
+          "sin(__x)",
+          "cos(__x)",
+      };
+      for (const char* n : ext_needles) {
+        if (ext_tr.msl.find(n) == std::string::npos) {
+          std::cerr << "extended MSL missing '" << n << "':\n" << ext_tr.msl << "\n";
+          return 1;
+        }
+      }
+    }
+
+    muda::testing::ScopedTempDir hdr_dir("muda_hdr_extract_test");
+    if (!hdr_dir.valid()) {
+      std::cerr << "failed to create temp header dir\n";
+      return 1;
+    }
+    {
+      std::ofstream dev_hdr(hdr_dir.path() / "dev_math_helper.h");
+      dev_hdr << "__device__ inline float helper_double_it(float x) { return x * 2.0f; }\n";
+      std::ofstream host_hdr(hdr_dir.path() / "host_only_stub.h");
+      host_hdr << "inline int host_only_val() { return 7; }\n";
+    }
+
+    const char* adv_src = R"CUDA(
+#include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+#include "dev_math_helper.h"
+#include "host_only_stub.h"
+
+#define NUM_THREADS 64
+#define USE_TABLES 1
+
+__constant__ const int kTable[4] = {1, 2, 3, 4};
+
+template <class T>
+__device__ inline void swap_vals(T& a, T& b) {
+  T tmp = a;
+  a = b;
+  b = tmp;
+}
+
+__device__ void inner_shared(float* dst, cg::thread_group tile) {
+  __shared__ float s_inner[16];
+  const int tid = threadIdx.x;
+  if (tid < 16) {
+    s_inner[tid] = rintf(__saturatef(dst[tid]) * 31.0f);
+    cg::sync(tile);
+    dst[tid] = floorf(s_inner[15 - tid]);
+  }
+}
+
+__device__ void outer_helper(float* buf, ushort* out_w, cg::thread_block cta) {
+  cg::thread_group tile = cg::tiled_partition(cta, 16);
+  inner_shared(buf, tile);
+  ushort a = static_cast<ushort>(kTable[0]);
+  ushort b = static_cast<ushort>(kTable[3]);
+  swap_vals(a, b);
+  float x = 1.0f, y = 2.0f;
+  swap_vals(x, y);
+  *out_w = static_cast<ushort>(a + static_cast<ushort>(x) + blockIdx.x);
+}
+
+__global__ void adv_kernel(const float* in, float* out, ushort* words) {
+  cg::thread_block cta = cg::this_thread_block();
+  __shared__ float buf[NUM_THREADS];
+  buf[threadIdx.x] = helper_double_it(in[threadIdx.x]);
+  cg::sync(cta);
+  ushort w = 0;
+  outer_helper(buf, &w, cta);
+  cg::sync(cta);
+  out[threadIdx.x] = buf[threadIdx.x];
+  if (threadIdx.x == 0) {
+    words[blockIdx.x] = w;
+  }
+}
+)CUDA";
+    muda::compiler::TranslationOptions adv_opts;
+    adv_opts.include_dirs.push_back(hdr_dir.path().string());
+    const auto adv_tr = muda::compiler::TranslateCudaToMsl(adv_src, adv_opts);
+    if (!adv_tr.ok()) {
+      std::cerr << "advanced CUDA translation failed [" << adv_tr.diagnostic_id()
+                << "]: " << adv_tr.error() << " | " << adv_tr.detail << "\n";
+      return 1;
+    }
+    const char* must_have[] = {
+        "namespace cooperative_groups",
+        "namespace cg = cooperative_groups;",
+        "#define NUM_THREADS 64",
+        "#define USE_TABLES 1",
+        "constant int kTable[4] = {1, 2, 3, 4};",
+        "inline float helper_double_it(",
+        "swap_vals__ushort(",
+        "swap_vals__float(",
+        "__muda_smem_inner_shared_s_inner",
+        "template <typename _MudaPtr0",
+        "rint(",
+        "saturate(",
+        "floor(",
+    };
+    for (const char* needle : must_have) {
+      if (adv_tr.msl.find(needle) == std::string::npos) {
+        std::cerr << "advanced MSL missing '" << needle << "':\n" << adv_tr.msl << "\n";
+        return 1;
+      }
+    }
+    if (adv_tr.msl.find("host_only_stub.h") != std::string::npos ||
+        adv_tr.msl.find("dev_math_helper.h") != std::string::npos) {
+      std::cerr << "MSL should not verbatim-copy #include lines:\n" << adv_tr.msl << "\n";
+      return 1;
+    }
+  }
+
+  // Test kernel syntax error rejected with actionable detail
   {
     const char* bad_kernel = R"CUDA(
 __global__ void broken_k(float* out) {
@@ -412,8 +617,8 @@ __global__ void broken_k(float* out) {
 }
 )CUDA";
     const auto bad_tr = muda::compiler::TranslateCudaToMsl(bad_kernel);
-    if (bad_tr.ok()) {
-      std::cerr << "syntax error inside kernel must fail translation\n";
+    if (bad_tr.ok() || bad_tr.detail.empty()) {
+      std::cerr << "syntax error inside kernel must fail translation with non-empty detail\n";
       return 1;
     }
   }

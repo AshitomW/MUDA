@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #pragma clang diagnostic push
@@ -45,14 +46,17 @@ namespace {
 
 std::string FormatParameterCppDeclaration(const KernelParameter& param) {
   std::string decl;
+  const std::string_view type_name =
+      param.custom_type_name.empty() ? CudaTypeName(param.type)
+                                     : std::string_view(param.custom_type_name);
   if (param.is_pointer()) {
     if (param.is_const()) {
       decl += "const ";
     }
-    decl += CudaTypeName(param.type);
+    decl += type_name;
     decl += "* ";
   } else {
-    decl += CudaTypeName(param.type);
+    decl += type_name;
     decl += " ";
   }
   decl += param.name;
@@ -66,6 +70,9 @@ std::string GenerateKernelStubAndLauncher(const TranslatedKernel& kernel) {
           "(dim3 __muda_grid, dim3 __muda_block, "
           "size_t __muda_shared, cudaStream_t __muda_stream";
   for (const KernelParameter& param : kernel.parameters) {
+    if (param.is_mutable_constant) {
+      continue;
+    }
     code += ", ";
     code += FormatParameterCppDeclaration(param);
   }
@@ -74,12 +81,24 @@ std::string GenerateKernelStubAndLauncher(const TranslatedKernel& kernel) {
     code += "  (void)cudaLaunchKernel(reinterpret_cast<const void*>(&__muda_host_stub_" +
             kernel.name + "), __muda_grid, __muda_block, nullptr, __muda_shared, __muda_stream);\n";
   } else {
+    for (std::size_t index = 0; index < kernel.parameters.size(); ++index) {
+      const KernelParameter& param = kernel.parameters[index];
+      if (param.is_mutable_constant) {
+        code += "  void* __muda_csym_" + std::to_string(index) +
+                " = mudaGetConstantSymbolAddress(&" + param.name + ");\n";
+      }
+    }
     code += "  void* __muda_args[" + std::to_string(kernel.parameters.size()) + "] = {";
     for (std::size_t index = 0; index < kernel.parameters.size(); ++index) {
       if (index > 0) {
         code += ", ";
       }
-      code += "const_cast<void*>(static_cast<const void*>(&" + kernel.parameters[index].name + "))";
+      if (kernel.parameters[index].is_mutable_constant) {
+        code += "&__muda_csym_" + std::to_string(index);
+      } else {
+        code += "const_cast<void*>(static_cast<const void*>(&" + kernel.parameters[index].name +
+                "))";
+      }
     }
     code += "};\n";
     code += "  (void)cudaLaunchKernel(reinterpret_cast<const void*>(&__muda_host_stub_" +
@@ -131,8 +150,21 @@ std::string GenerateEmbeddedRegistration(std::span<const TranslatedKernel> kerne
     }
   }
 
+  std::unordered_set<std::string> registered_const_syms;
+  auto emit_const_registrations = [&]() {
+    for (const TranslatedKernel& kernel : kernels) {
+      for (const KernelParameter& param : kernel.parameters) {
+        if (param.is_mutable_constant && registered_const_syms.insert(param.name).second) {
+          code += "  (void)mudaRegisterConstantSymbol(&" + param.name + ", sizeof(" + param.name +
+                  "));\n";
+        }
+      }
+    }
+  };
+
   if (!metallib_bytes.empty()) {
     code += "__attribute__((constructor)) void __muda_register_all_kernels() {\n";
+    emit_const_registrations();
     for (const TranslatedKernel& kernel : kernels) {
       const std::string& msl_entry = kernel.msl_name.empty() ? kernel.name : kernel.msl_name;
       const std::string params_ptr =
@@ -146,6 +178,7 @@ std::string GenerateEmbeddedRegistration(std::span<const TranslatedKernel> kerne
     code += "}\n";
   } else if (!msl_source.empty()) {
     code += "__attribute__((constructor)) void __muda_register_all_kernels() {\n";
+    emit_const_registrations();
     for (const TranslatedKernel& kernel : kernels) {
       const std::string& msl_entry = kernel.msl_name.empty() ? kernel.name : kernel.msl_name;
       const std::string params_ptr =
@@ -176,11 +209,74 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
   HostRewriterVisitor(clang::ASTContext& ctx, clang::Rewriter& rewriter,
                       std::span<const TranslatedKernel> kernels,
                       std::vector<std::pair<unsigned, unsigned>>* out_excluded_ranges)
-      : sm_(ctx.getSourceManager()),
+      : ctx_(ctx),
+        sm_(ctx.getSourceManager()),
         lang_opts_(ctx.getLangOpts()),
         rewriter_(rewriter),
         kernels_(kernels),
         excluded_ranges_(out_excluded_ranges) {}
+
+  bool VisitVarDecl(clang::VarDecl* decl) {
+    if (decl == nullptr || !sm_.isInMainFile(sm_.getExpansionLoc(decl->getLocation()))) {
+      return true;
+    }
+    if (const auto* attr = decl->getAttr<clang::CUDAConstantAttr>()) {
+      RemoveAttrRange(attr->getRange());
+    }
+    return true;
+  }
+
+  bool TraverseFunctionTemplateDecl(clang::FunctionTemplateDecl* tmpl) {
+    if (tmpl == nullptr || !sm_.isInMainFile(sm_.getExpansionLoc(tmpl->getLocation()))) {
+      return clang::RecursiveASTVisitor<HostRewriterVisitor>::TraverseFunctionTemplateDecl(tmpl);
+    }
+    const clang::FunctionDecl* decl = tmpl->getTemplatedDecl();
+    if (decl == nullptr) {
+      return true;
+    }
+    const bool is_global = decl->hasAttr<clang::CUDAGlobalAttr>();
+    const bool is_device = decl->hasAttr<clang::CUDADeviceAttr>();
+    const bool is_host = decl->hasAttr<clang::CUDAHostAttr>();
+
+    if (is_global) {
+      RecordExcludedRange(tmpl->getSourceRange());
+      if (decl->isThisDeclarationADefinition()) {
+        const std::string base_name = decl->getNameAsString();
+        std::string launchers;
+        for (const TranslatedKernel& kernel : kernels_) {
+          if (kernel.template_base_name == base_name) {
+            launchers += GenerateKernelStubAndLauncher(kernel);
+          }
+        }
+        ReplaceRange(tmpl->getSourceRange(), launchers);
+      } else {
+        RemoveDeclWithTrailingSemicolon(tmpl->getSourceRange());
+      }
+      return true;
+    }
+
+    if (is_device && !is_host) {
+      RecordExcludedRange(tmpl->getSourceRange());
+      if (decl->isThisDeclarationADefinition()) {
+        ReplaceRange(tmpl->getSourceRange(), "");
+      } else {
+        RemoveDeclWithTrailingSemicolon(tmpl->getSourceRange());
+      }
+      return true;
+    }
+
+    if (is_device) {
+      if (const auto* attr = decl->getAttr<clang::CUDADeviceAttr>()) {
+        RemoveAttrRange(attr->getRange());
+      }
+    }
+    if (is_host) {
+      if (const auto* attr = decl->getAttr<clang::CUDAHostAttr>()) {
+        RemoveAttrRange(attr->getRange());
+      }
+    }
+    return true;
+  }
 
   bool TraverseFunctionDecl(clang::FunctionDecl* decl) {
     if (decl == nullptr || !sm_.isInMainFile(sm_.getExpansionLoc(decl->getLocation()))) {
@@ -271,7 +367,8 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
       stream = "nullptr";
     }
 
-    std::string replacement = "__muda_launch_" + callee->getNameAsString() + "(dim3(" + grid +
+    const std::string launch_name = MangleFunctionName(callee, ctx_);
+    std::string replacement = "__muda_launch_" + launch_name + "(dim3(" + grid +
                               "), dim3(" + block + "), static_cast<size_t>(" + shared +
                               "), static_cast<cudaStream_t>(" + stream + ")";
     for (unsigned i = 0; i < call->getNumArgs(); ++i) {
@@ -342,6 +439,7 @@ class HostRewriterVisitor : public clang::RecursiveASTVisitor<HostRewriterVisito
     }
   }
 
+  const clang::ASTContext& ctx_;
   const clang::SourceManager& sm_;
   const clang::LangOptions& lang_opts_;
   clang::Rewriter& rewriter_;
@@ -450,6 +548,29 @@ HostRewriteResult RewriteHostCudaToCppWithClang(std::string_view cuda_source,
   full_cpp.reserve(body_rewritten.size() + payload_size * 5 + 1024);
   full_cpp += "#include <cuda_runtime.h>\n";
   full_cpp += "#include <cstddef>\n";
+  full_cpp +=
+      "#ifndef MUDA_HOST_SCALAR_ALIASES\n#define MUDA_HOST_SCALAR_ALIASES\n"
+      "using uchar = unsigned char;\n"
+      "using ushort = unsigned short;\n"
+      "using uint = unsigned int;\n"
+      "using ulong = unsigned long long;\n"
+      "#endif\n"
+      "#ifndef MUDA_HOST_DEVICE_STUBS\n#define MUDA_HOST_DEVICE_STUBS\n"
+      "namespace {\n"
+      "[[maybe_unused]] inline constexpr uint3 threadIdx{0u, 0u, 0u};\n"
+      "[[maybe_unused]] inline constexpr uint3 blockIdx{0u, 0u, 0u};\n"
+      "[[maybe_unused]] inline constexpr dim3 blockDim{1u, 1u, 1u};\n"
+      "[[maybe_unused]] inline constexpr dim3 gridDim{1u, 1u, 1u};\n"
+      "[[maybe_unused]] inline constexpr int warpSize = 32;\n"
+      "}  // namespace\n"
+      "inline void __syncthreads() {}\n"
+      "inline void __syncwarp(unsigned int = 0xFFFFFFFFu) {}\n"
+      "inline void __threadfence() {}\n"
+      "inline void __threadfence_block() {}\n"
+      "inline void __threadfence_system() {}\n"
+      "inline float __saturatef(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }\n"
+      "template <typename T> inline T __ldg(const T* p) { return *p; }\n"
+      "#endif\n";
   full_cpp += body_rewritten;
   full_cpp += GenerateEmbeddedRegistration(kernels, metallib_bytes, msl_source);
   return {DiagnosticCode::kOk, std::move(full_cpp)};

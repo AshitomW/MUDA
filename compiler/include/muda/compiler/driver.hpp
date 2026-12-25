@@ -44,6 +44,7 @@ struct CompileOptions {
 struct CompileResult {
   Status status = Status::kError;
   DiagnosticCode code = DiagnosticCode::kNoInputFile;
+  std::string detail;
   std::filesystem::path output_path;
   std::filesystem::path metallib_path;
   std::string kernel_name;
