@@ -589,6 +589,14 @@ std::string LowerExpression(std::string_view expr) {
         }
       }
     }
+    if (word == "this_thread_block" && next < expr.size() && expr[next] == '(') {
+      const std::size_t close = FindMatching(expr, next, '(', ')');
+      if (close != std::string_view::npos && Trim(expr.substr(next + 1, close - next - 1)).empty()) {
+        result.append("this_thread_block(threads_per_threadgroup, thread_position_in_threadgroup)");
+        i = close + 1;
+        continue;
+      }
+    }
     const std::string_view math_rep = MathIntrinsicReplacement(word);
     if (!math_rep.empty() && next < expr.size() && expr[next] == '(') {
       result.append(math_rep);
@@ -843,6 +851,15 @@ DiagnosticCode ExtractSharedMemoryAndLowerBody(std::string_view raw_body,
         result.push_back('.');
         result.push_back(body[axis]);
         index = axis + 1;
+        continue;
+      }
+    }
+
+    if (word == "this_thread_block" && next < body.size() && body[next] == '(') {
+      const std::size_t close = FindMatching(body, next, '(', ')');
+      if (close != std::string_view::npos && Trim(body.substr(next + 1, close - next - 1)).empty()) {
+        result.append("this_thread_block(threads_per_threadgroup, thread_position_in_threadgroup)");
+        index = close + 1;
         continue;
       }
     }
@@ -1876,7 +1893,10 @@ void ExtractIncludes(std::string_view source, std::vector<std::string>* out_incl
         if (sv.starts_with('"')) {
           if (line.find("cuda_runtime.h") == std::string_view::npos &&
               line.find("cuda.h") == std::string_view::npos &&
-              line.find("cuda_fp16.h") == std::string_view::npos) {
+              line.find("cuda_fp16.h") == std::string_view::npos &&
+              line.find("cuda_bf16.h") == std::string_view::npos &&
+              line.find("cooperative_groups.h") == std::string_view::npos &&
+              line.find("vector_types.h") == std::string_view::npos) {
             out_includes->emplace_back(Trim(line));
           }
         }

@@ -22,9 +22,13 @@ namespace cooperative_groups {
 struct thread_group {
   unsigned int _size = 1u;
   unsigned int _rank = 0u;
+  unsigned int _meta_rank = 0u;
+  unsigned int _meta_size = 1u;
 
   MUDA_CG_HD unsigned int size() const noexcept { return _size; }
   MUDA_CG_HD unsigned int thread_rank() const noexcept { return _rank; }
+  MUDA_CG_HD unsigned int meta_group_rank() const noexcept { return _meta_rank; }
+  MUDA_CG_HD unsigned int meta_group_size() const noexcept { return _meta_size; }
   MUDA_CG_D void sync() const {}
 };
 
@@ -32,7 +36,7 @@ struct thread_block {
   unsigned int _size = 1u;
   unsigned int _rank = 0u;
 
-  MUDA_CG_HD operator thread_group() const noexcept { return thread_group{_size, _rank}; }
+  MUDA_CG_HD operator thread_group() const noexcept { return thread_group{_size, _rank, 0u, 1u}; }
   MUDA_CG_HD unsigned int size() const noexcept { return _size; }
   MUDA_CG_HD unsigned int thread_rank() const noexcept { return _rank; }
   MUDA_CG_D dim3 group_index() const noexcept { return dim3{0u, 0u, 0u}; }
@@ -45,10 +49,16 @@ template <unsigned int Size>
 struct thread_block_tile {
   static constexpr unsigned int kSize = Size;
   unsigned int _rank = 0u;
+  unsigned int _meta_rank = 0u;
+  unsigned int _meta_size = 1u;
 
-  MUDA_CG_HD operator thread_group() const noexcept { return thread_group{Size, _rank}; }
+  MUDA_CG_HD operator thread_group() const noexcept {
+    return thread_group{Size, _rank, _meta_rank, _meta_size};
+  }
   MUDA_CG_HD constexpr unsigned int size() const noexcept { return Size; }
   MUDA_CG_HD unsigned int thread_rank() const noexcept { return _rank; }
+  MUDA_CG_HD unsigned int meta_group_rank() const noexcept { return _meta_rank; }
+  MUDA_CG_HD unsigned int meta_group_size() const noexcept { return _meta_size; }
   MUDA_CG_D void sync() const {}
 
   template <typename T>
@@ -79,12 +89,14 @@ struct thread_block_tile {
 MUDA_CG_D thread_block this_thread_block() noexcept { return thread_block{}; }
 
 MUDA_CG_D thread_group tiled_partition(const thread_group& parent, unsigned int tile_size) noexcept {
-  return thread_group{tile_size, parent._rank % (tile_size > 0u ? tile_size : 1u)};
+  const unsigned int s = tile_size > 0u ? tile_size : 1u;
+  return thread_group{s, parent._rank % s, parent._rank / s, (parent._size + s - 1u) / s};
 }
 
 template <unsigned int Size>
 MUDA_CG_D thread_block_tile<Size> tiled_partition(const thread_group& parent) noexcept {
-  return thread_block_tile<Size>{parent._rank % (Size > 0u ? Size : 1u)};
+  constexpr unsigned int s = Size > 0u ? Size : 1u;
+  return thread_block_tile<Size>{parent._rank % s, parent._rank / s, (parent._size + s - 1u) / s};
 }
 
 MUDA_CG_D void sync(const thread_block&) {}

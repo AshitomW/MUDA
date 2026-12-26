@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -210,15 +211,16 @@ CUresult CompileAndRegisterModule(const muda::compiler::TranslationResult& tr, C
     } else if (@available(macOS 15.0, *)) {
       options.languageVersion = MTLLanguageVersion3_2;
     }
+    const char* fast_math_env = std::getenv("MUDA_FAST_MATH");
+    const bool enable_fast_math =
+        (trans_opts.fp64_policy == muda::compiler::Fp64Policy::kOff) &&
+        (fast_math_env != nullptr && std::string_view(fast_math_env) == "1");
     if (@available(macOS 15.0, *)) {
-      options.mathMode = (trans_opts.fp64_policy == muda::compiler::Fp64Policy::kOff)
-                             ? MTLMathModeFast
-                             : MTLMathModeSafe;
+      options.mathMode = enable_fast_math ? MTLMathModeFast : MTLMathModeSafe;
     } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      options.fastMathEnabled =
-          (trans_opts.fp64_policy == muda::compiler::Fp64Policy::kOff) ? YES : NO;
+      options.fastMathEnabled = enable_fast_math ? YES : NO;
 #pragma clang diagnostic pop
     }
 

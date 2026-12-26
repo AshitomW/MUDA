@@ -28,6 +28,11 @@ emscripten::val SerializeResult(const compiler::TranslationResult& result) {
   obj.set("diagnostic_id", std::string(result.diagnostic_id()));
   obj.set("error", std::string(result.error()));
   obj.set("detail", result.detail);
+  emscripten::val warnings = emscripten::val::array();
+  for (std::size_t i = 0; i < result.warnings.size(); ++i) {
+    warnings.set(static_cast<unsigned int>(i), result.warnings[i]);
+  }
+  obj.set("warnings", warnings);
   obj.set("msl", result.msl);
 
   emscripten::val kernels = emscripten::val::array();

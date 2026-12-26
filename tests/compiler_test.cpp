@@ -393,6 +393,142 @@ int main() {
     }
   }
 
+  // Test real cooperative_groups block/tile metadata, divergent sub-32 sync, and IEEE-754 safe math
+  {
+    const std::filesystem::path cg_cu = temp_dir.path() / "cg_safe_math.cu";
+    {
+      std::ofstream out(cg_cu);
+      out << R"CUDA(
+#include <cooperative_groups.h>
+#include <cstdio>
+#include <cmath>
+#include <cuda_runtime.h>
+
+namespace cg = cooperative_groups;
+
+__global__ void cg_and_nan_kernel(const float* in_vals,
+                                  unsigned int* out_meta,
+                                  int* out_ranks,
+                                  float* out_best,
+                                  int* out_isnan) {
+  cg::thread_block cta = cg::this_thread_block();
+  cg::thread_group tile = cg::tiled_partition(cta, 16);
+  const unsigned int tid = cta.thread_rank();
+
+  out_meta[tid * 6 + 0] = cta.size();
+  out_meta[tid * 6 + 1] = cta.thread_rank();
+  out_meta[tid * 6 + 2] = tile.size();
+  out_meta[tid * 6 + 3] = tile.thread_rank();
+  out_meta[tid * 6 + 4] = tile.meta_group_rank();
+  out_meta[tid * 6 + 5] = tile.meta_group_size();
+
+  __shared__ int ranks[16];
+  if (tid < 16) {
+    int rank = 0;
+    for (int i = 0; i < 16; ++i) {
+      rank += (in_vals[i] < in_vals[tid]) ? 1 : 0;
+    }
+    ranks[tid] = rank;
+    cg::sync(tile);
+    for (int i = 0; i < 15; ++i) {
+      if (static_cast<int>(tid) > i && ranks[tid] == ranks[i]) {
+        ++ranks[tid];
+      }
+      cg::sync(tile);
+    }
+    out_ranks[tid] = ranks[tid];
+  }
+
+  if (tid == 0) {
+    float x = in_vals[0];
+    float denom = x - x;
+    float err = 0.0f / denom;
+    float best = 42.0f;
+    if (err < best) {
+      best = err;
+    }
+    out_best[0] = best;
+    out_isnan[0] = (err != err) ? 1 : 0;
+  }
+}
+
+int main() {
+  constexpr unsigned int kThreads = 64;
+  float h_in[16] = {3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3};
+  unsigned int h_meta[kThreads * 6] = {};
+  int h_ranks[16] = {};
+  float h_best = -1.0f;
+  int h_isnan = 0;
+
+  float* d_in = nullptr;
+  unsigned int* d_meta = nullptr;
+  int* d_ranks = nullptr;
+  float* d_best = nullptr;
+  int* d_isnan = nullptr;
+  if (cudaMalloc(reinterpret_cast<void**>(&d_in), sizeof(h_in)) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&d_meta), sizeof(h_meta)) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&d_ranks), sizeof(h_ranks)) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&d_best), sizeof(float)) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&d_isnan), sizeof(int)) != cudaSuccess) {
+    return 1;
+  }
+  cudaMemcpy(d_in, h_in, sizeof(h_in), cudaMemcpyHostToDevice);
+  cg_and_nan_kernel<<<1, kThreads>>>(d_in, d_meta, d_ranks, d_best, d_isnan);
+  if (cudaDeviceSynchronize() != cudaSuccess) {
+    return 2;
+  }
+  cudaMemcpy(h_meta, d_meta, sizeof(h_meta), cudaMemcpyDeviceToHost);
+  cudaMemcpy(h_ranks, d_ranks, sizeof(h_ranks), cudaMemcpyDeviceToHost);
+  cudaMemcpy(&h_best, d_best, sizeof(float), cudaMemcpyDeviceToHost);
+  cudaMemcpy(&h_isnan, d_isnan, sizeof(int), cudaMemcpyDeviceToHost);
+  cudaFree(d_in);
+  cudaFree(d_meta);
+  cudaFree(d_ranks);
+  cudaFree(d_best);
+  cudaFree(d_isnan);
+
+  for (unsigned int t = 0; t < kThreads; ++t) {
+    if (h_meta[t * 6 + 0] != kThreads || h_meta[t * 6 + 1] != t ||
+        h_meta[t * 6 + 2] != 16u || h_meta[t * 6 + 3] != (t % 16u) ||
+        h_meta[t * 6 + 4] != (t / 16u) || h_meta[t * 6 + 5] != 4u) {
+      std::printf("BAD_META t=%u: %u %u %u %u %u %u\n", t,
+                  h_meta[t * 6 + 0], h_meta[t * 6 + 1], h_meta[t * 6 + 2],
+                  h_meta[t * 6 + 3], h_meta[t * 6 + 4], h_meta[t * 6 + 5]);
+      return 3;
+    }
+  }
+  const int expected_ranks[16] = {3, 0, 6, 1, 7, 13, 2, 10, 8, 4, 9, 12, 14, 11, 15, 5};
+  for (int i = 0; i < 16; ++i) {
+    if (h_ranks[i] != expected_ranks[i]) {
+      std::printf("BAD_RANK i=%d got=%d exp=%d\n", i, h_ranks[i], expected_ranks[i]);
+      return 4;
+    }
+  }
+  if (h_best != 42.0f || h_isnan != 1) {
+    std::printf("BAD_SAFE_MATH best=%f isnan=%d\n", h_best, h_isnan);
+    return 5;
+  }
+  std::printf("CG_SAFE_MATH_OK\n");
+  return 0;
+}
+)CUDA";
+    }
+    const std::filesystem::path cg_bin = temp_dir.path() / "cg_safe_math_bin";
+    muda::compiler::CompileOptions cg_opts;
+    cg_opts.input = cg_cu;
+    cg_opts.output = cg_bin;
+    cg_opts.output_kind = muda::compiler::OutputKind::kExecutable;
+    const auto cg_res = muda::compiler::Compile(cg_opts);
+    if (cg_res.status != muda::compiler::Status::kOk) {
+      std::cerr << "cg_safe_math compile failed [" << cg_res.diagnostic_id()
+                << "]: " << cg_res.message() << " | " << cg_res.detail << "\n";
+      return 1;
+    }
+    if (!RunExecutableAndCheckOutput(cg_bin, "CG_SAFE_MATH_OK")) {
+      return 1;
+    }
+  }
+
   if (!muda::compiler::MetalToolchainAvailable()) {
     std::cout << "skip: Metal toolchain unavailable\n";
     return 77;

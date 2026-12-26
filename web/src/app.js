@@ -172,8 +172,9 @@ class PlaygroundApp {
     this.lastResult = result;
 
     if (result.ok) {
+      const warnings = Array.isArray(result.warnings) ? result.warnings : [];
       if (this.el.statusBadge) {
-        this.el.statusBadge.textContent = "Valid MSL";
+        this.el.statusBadge.textContent = warnings.length > 0 ? "Valid MSL (warnings)" : "Valid MSL";
         this.el.statusBadge.className = "status-badge status-ok";
       }
       if (this.el.mslOutput) {
@@ -184,6 +185,18 @@ class PlaygroundApp {
       this.inspector.render(result);
 
       if (this.el.diagnosticsContainer) {
+        const esc = (s) => String(s || "").replace(/[&<>"']/g, (c) => (
+          { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]
+        ));
+        const warnHtml = warnings.map((w) => `
+          <div class="diag-banner diag-warn">
+            <div class="diag-icon">!</div>
+            <div class="diag-body">
+              <strong>Warning</strong>
+              <p>${esc(w)}</p>
+            </div>
+          </div>
+        `).join("");
         this.el.diagnosticsContainer.innerHTML = `
           <div class="diag-banner diag-ok">
             <div class="diag-icon">✓</div>
@@ -192,6 +205,7 @@ class PlaygroundApp {
               <p>Generated clean Metal Shading Language for ${result.kernels.length} kernel(s) in ${elapsedMs.toFixed(2)} ms.</p>
             </div>
           </div>
+          ${warnHtml}
         `;
       }
     } else {

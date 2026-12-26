@@ -718,6 +718,12 @@ class BodyLoweringVisitor : public clang::RecursiveASTVisitor<BodyLoweringVisito
       if (out_uses_cg_ != nullptr) {
         *out_uses_cg_ = true;
       }
+      if (callee->getNameAsString() == "this_thread_block" && call->getNumArgs() == 0) {
+        ReplaceRange(call->getSourceRange(),
+                     "cooperative_groups::this_thread_block(threads_per_threadgroup, "
+                     "thread_position_in_threadgroup)");
+        return !ShouldStop();
+      }
       return clang::RecursiveASTVisitor<BodyLoweringVisitor>::TraverseCallExpr(call);
     }
 
@@ -1188,6 +1194,34 @@ class CallAndBuiltinScanner : public clang::RecursiveASTVisitor<CallAndBuiltinSc
     if (const clang::FunctionDecl* callee = call->getDirectCallee()) {
       if (IsCooperativeGroupsDecl(callee)) {
         uses_cg = true;
+        const std::string cname = callee->getNameAsString();
+        if (cname == "this_thread_block") {
+          required_builtins |= (mmir::BuiltinFlag::kTid | mmir::BuiltinFlag::kTpt);
+        } else if (cname == "tiled_partition") {
+          bool is_sub32 = false;
+          if (const auto* targs = callee->getTemplateSpecializationArgs()) {
+            if (targs->size() >= 1 && targs->get(0).getKind() == clang::TemplateArgument::Integral) {
+              const llvm::APSInt val = targs->get(0).getAsIntegral();
+              if (val.isNonNegative() && val.getZExtValue() < 32ull) {
+                is_sub32 = true;
+              }
+            }
+          }
+          if (!is_sub32 && call->getNumArgs() >= 2) {
+            clang::Expr::EvalResult eval_res;
+            if (call->getArg(1)->EvaluateAsInt(eval_res, ctx_)) {
+              const llvm::APSInt val = eval_res.Val.getInt();
+              if (val.isNonNegative() && val.getZExtValue() < 32ull) {
+                is_sub32 = true;
+              }
+            } else {
+              is_sub32 = true;
+            }
+          }
+          if (is_sub32) {
+            uses_sub32_tile = true;
+          }
+        }
       } else {
         const std::string cname = callee->getNameAsString();
         if (cname == "__shfl_sync" || cname == "__shfl_down_sync" || cname == "__shfl_up_sync" ||
@@ -1267,6 +1301,7 @@ class CallAndBuiltinScanner : public clang::RecursiveASTVisitor<CallAndBuiltinSc
   std::uint32_t required_builtins = mmir::BuiltinFlag::kNone;
   bool uses_cg = false;
   bool uses_warp_size = false;
+  bool uses_sub32_tile = false;
   std::vector<const clang::FunctionDecl*> callees;
   std::vector<const clang::VarDecl*> referenced_globals;
   std::vector<const clang::TagDecl*> referenced_tags;
@@ -1826,6 +1861,28 @@ class DeviceExtractorVisitor : public clang::RecursiveASTVisitor<DeviceExtractor
       module_->kernels.push_back(std::move(kernel_fn));
     }
 
+    bool any_sub32_tile = false;
+    for (clang::FunctionDecl* k : collected_kernels_) {
+      if (kernel_scans.at(k->getCanonicalDecl()).scan.uses_sub32_tile) {
+        any_sub32_tile = true;
+        break;
+      }
+    }
+    if (!any_sub32_tile) {
+      for (const clang::FunctionDecl* dc : active_devices) {
+        if (device_scans.at(dc).scan.uses_sub32_tile) {
+          any_sub32_tile = true;
+          break;
+        }
+      }
+    }
+    if (any_sub32_tile) {
+      module_->warnings.emplace_back(
+          "Sub-32 cooperative_groups::tiled_partition detected: Metal has no masked sub-SIMD "
+          "execution barrier; sync() uses a Metal 3.2 SIMD-scoped memory fence "
+          "(atomic_thread_fence) instead of a divergent barrier.");
+    }
+
     return DiagnosticCode::kOk;
   }
 
@@ -2284,6 +2341,7 @@ TranslationResult TranslateCudaToMslWithClang(std::string_view source,
   }
 
   result.code = DiagnosticCode::kOk;
+  result.warnings = module.warnings;
   result.msl = mmir::EmitMslModule(module);
   result.kernels.reserve(module.kernels.size());
   for (const mmir::KernelFunction& kernel_fn : module.kernels) {

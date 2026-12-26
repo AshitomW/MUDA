@@ -225,6 +225,13 @@
   color: #f85149;
 }
 
+.diag-warn {
+  background-color: rgba(210, 153, 34, 0.15);
+  border: 1px solid rgba(210, 153, 34, 0.35);
+  color: #d29922;
+  margin-top: 8px;
+}
+
 .diag-icon {
   font-size: 18px;
   font-weight: bold;

@@ -95,6 +95,7 @@ struct Module {
   std::vector<std::string> type_decls;
   std::vector<std::string> constant_decls;
   std::vector<std::string> cg_namespace_aliases;
+  std::vector<std::string> warnings;
   std::vector<DeviceFunction> device_functions;
   std::vector<KernelFunction> kernels;
   bool uses_cooperative_groups = false;

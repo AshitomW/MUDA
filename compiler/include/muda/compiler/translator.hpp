@@ -59,6 +59,7 @@ struct TranslatedKernel {
 struct TranslationResult {
   DiagnosticCode code = DiagnosticCode::kMissingGlobalKernel;
   std::string detail;
+  std::vector<std::string> warnings;
   TranslatedKernel kernel;
   std::vector<TranslatedKernel> kernels;
   std::string msl;

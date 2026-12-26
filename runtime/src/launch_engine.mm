@@ -9,9 +9,11 @@
 #import <Metal/Metal.h>
 
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "error_state.hpp"
@@ -31,6 +33,11 @@ struct KernelMruEntry {
 constexpr std::size_t kKernelMruSize = 4;
 thread_local std::array<KernelMruEntry, kKernelMruSize> tl_kernel_mru{};
 thread_local std::size_t tl_kernel_mru_cursor = 0;
+
+bool IsFastMathRequested() noexcept {
+  const char* env = std::getenv("MUDA_FAST_MATH");
+  return env != nullptr && std::string_view(env) == "1";
+}
 
 }  // namespace
 
@@ -264,7 +271,14 @@ cudaError_t LaunchEngine::RegisterKernelFromSource(const void* host_func, const 
     } else if (@available(macOS 15.0, *)) {
       options.languageVersion = MTLLanguageVersion3_2;
     }
-    options.mathMode = MTLMathModeFast;
+    if (@available(macOS 15.0, *)) {
+      options.mathMode = IsFastMathRequested() ? MTLMathModeFast : MTLMathModeSafe;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      options.fastMathEnabled = IsFastMathRequested() ? YES : NO;
+#pragma clang diagnostic pop
+    }
     NSError* error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:source_str options:options error:&error];
     if (library == nil) {

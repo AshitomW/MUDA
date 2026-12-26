@@ -285,6 +285,8 @@ bool CompileMetalToAir(const std::filesystem::path& metal_path,
   };
   if (options.optimization == OptimizationLevel::kFast && options.fp64_policy == Fp64Policy::kOff) {
     compile_args.emplace_back("-ffast-math");
+  } else {
+    compile_args.emplace_back("-fno-fast-math");
   }
   if (options.fp64_policy == Fp64Policy::kIeee64) {
     compile_args.emplace_back("-DMUDA_FP64_IEEE=1");

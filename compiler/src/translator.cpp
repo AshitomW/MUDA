@@ -128,9 +128,34 @@ bool AppendUniqueHoisted(std::vector<mmir::HoistedSharedParam>* dst,
 struct BodyScanInfo {
   std::uint32_t builtins = mmir::BuiltinFlag::kNone;
   bool uses_warp_size = false;
+  bool uses_sub32_tile = false;
   std::vector<std::string> callees;
   std::vector<std::string> mutable_const_refs;
 };
+
+bool ParseUnsignedTileSize(std::string_view text, std::uint64_t* out_val) noexcept {
+  const std::string_view sv = Trim(text);
+  if (sv.empty()) {
+    return false;
+  }
+  std::uint64_t val = 0;
+  std::size_t idx = 0;
+  while (idx < sv.size() && sv[idx] >= '0' && sv[idx] <= '9') {
+    val = val * 10u + static_cast<std::uint64_t>(sv[idx] - '0');
+    ++idx;
+  }
+  if (idx == 0) {
+    return false;
+  }
+  while (idx < sv.size() && (sv[idx] == 'u' || sv[idx] == 'U' || sv[idx] == 'l' || sv[idx] == 'L')) {
+    ++idx;
+  }
+  if (idx != sv.size()) {
+    return false;
+  }
+  *out_val = val;
+  return true;
+}
 
 BodyScanInfo ScanLegacyBody(std::string_view body,
                             const std::unordered_set<std::string>& device_names,
@@ -165,6 +190,33 @@ BodyScanInfo ScanLegacyBody(std::string_view body,
       info.builtins |= mmir::BuiltinFlag::kSimdGroup;
     } else if (word == "warpSize") {
       info.uses_warp_size = true;
+    } else if (word == "tiled_partition") {
+      std::size_t pos = i;
+      while (pos < body.size() && IsSpace(body[pos])) {
+        ++pos;
+      }
+      if (pos < body.size() && body[pos] == '<') {
+        const std::size_t gt = FindMatching(body, pos, '<', '>');
+        if (gt != std::string_view::npos) {
+          std::uint64_t tile_n = 0;
+          if (!ParseUnsignedTileSize(body.substr(pos + 1, gt - pos - 1), &tile_n) ||
+              tile_n < 32u) {
+            info.uses_sub32_tile = true;
+          }
+        }
+      } else if (pos < body.size() && body[pos] == '(') {
+        const std::size_t close = FindMatching(body, pos, '(', ')');
+        if (close != std::string_view::npos) {
+          const std::vector<std::string_view> args =
+              SplitParameters(body.substr(pos + 1, close - pos - 1));
+          if (args.size() >= 2) {
+            std::uint64_t tile_n = 0;
+            if (!ParseUnsignedTileSize(args[1], &tile_n) || tile_n < 32u) {
+              info.uses_sub32_tile = true;
+            }
+          }
+        }
+      }
     }
 
     const std::string word_str(word);
@@ -352,6 +404,26 @@ TranslationResult TranslateCudaToMslLegacyImpl(std::string_view source,
   ExtractCooperativeGroupsInfo(source, &module.uses_cooperative_groups,
                                &module.cg_namespace_aliases);
 
+  std::vector<std::string> unresolved_includes;
+  ExtractIncludes(source, &unresolved_includes);
+  if (!unresolved_includes.empty()) {
+    std::string header_list;
+    for (const std::string& inc : unresolved_includes) {
+      const std::size_t q1 = inc.find('"');
+      const std::size_t q2 = (q1 == std::string::npos) ? std::string::npos : inc.find('"', q1 + 1);
+      const std::string name =
+          (q1 != std::string::npos && q2 != std::string::npos) ? inc.substr(q1, q2 - q1 + 1) : inc;
+      if (!header_list.empty()) {
+        header_list += ", ";
+      }
+      header_list += name;
+    }
+    module.warnings.emplace_back(
+        "Unresolved local header(s) in standalone/Wasm mode: " + header_list +
+        " — device functions or types from those headers must be inlined or compiled with native "
+        "mudac -I <dir>.");
+  }
+
   std::vector<mmir::MutableConstantBinding> mutable_const_list;
   const DiagnosticCode const_status = ExtractConstantGlobals(
       source, &module.constant_decls, &mutable_const_list, options.fp64_policy, &detail);
@@ -391,12 +463,16 @@ TranslationResult TranslateCudaToMslLegacyImpl(std::string_view source,
     mutable_const_map.emplace(mc.name, mc);
   }
 
+  bool any_sub32_tile = false;
   std::vector<BodyScanInfo> device_scans;
   device_scans.reserve(module.device_functions.size());
   for (auto& fn : module.device_functions) {
     BodyScanInfo scan = ScanLegacyBody(fn.lowered_body, device_names, mutable_const_names);
     if (scan.uses_warp_size) {
       module.uses_warp_size = true;
+    }
+    if (scan.uses_sub32_tile) {
+      any_sub32_tile = true;
     }
     fn.required_builtins = scan.builtins;
     for (const std::string& mc_name : scan.mutable_const_refs) {
@@ -469,6 +545,9 @@ TranslationResult TranslateCudaToMslLegacyImpl(std::string_view source,
     if (kscan.uses_warp_size) {
       module.uses_warp_size = true;
     }
+    if (kscan.uses_sub32_tile) {
+      any_sub32_tile = true;
+    }
     kernel_fn.required_builtins = kscan.builtins;
     for (const std::string& mc_name : kscan.mutable_const_refs) {
       (void)AppendUniqueMc(&kernel_fn.mutable_constants, mutable_const_map.at(mc_name));
@@ -503,6 +582,13 @@ TranslationResult TranslateCudaToMslLegacyImpl(std::string_view source,
     kernel_fn.lowered_body = RewriteLegacyCallSites(kernel_fn.lowered_body, device_const_map);
   }
 
+  if (any_sub32_tile) {
+    module.warnings.emplace_back(
+        "Sub-32 cooperative_groups::tiled_partition detected: Metal has no masked sub-SIMD "
+        "execution barrier; sync() uses a Metal 3.2 SIMD-scoped memory fence "
+        "(atomic_thread_fence) instead of a divergent barrier.");
+  }
+
   const DiagnosticCode verify_status = mmir::VerifyModule(module);
   if (verify_status != DiagnosticCode::kOk) {
     return Failure(verify_status, detail);
@@ -510,6 +596,7 @@ TranslationResult TranslateCudaToMslLegacyImpl(std::string_view source,
 
   TranslationResult result;
   result.code = DiagnosticCode::kOk;
+  result.warnings = module.warnings;
   result.msl = mmir::EmitMslModule(module);
 
   result.kernels.reserve(module.kernels.size());

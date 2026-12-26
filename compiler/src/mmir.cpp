@@ -108,43 +108,70 @@ bool ModuleUsesFp64(const Module& module) noexcept {
 constexpr std::string_view GetMudaCooperativeGroupsMslPreamble() noexcept {
   return R"MSL(
 namespace cooperative_groups {
+inline void _sync_tile(uint tile_size, uint block_size) {
+  if (tile_size >= block_size) {
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  } else if (tile_size == 32u && (block_size % 32u) == 0u) {
+    simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  } else if (tile_size < 32u) {
+#if __METAL_VERSION__ >= 320
+    atomic_thread_fence(mem_flags::mem_threadgroup | mem_flags::mem_device,
+                        memory_order_seq_cst, thread_scope_simdgroup);
+#else
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+#endif
+  } else {
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  }
+}
 struct thread_group {
   uint _size;
   uint _rank;
-  inline void sync() const {
-    if (_size <= 32u) {
-      simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    } else {
-      threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    }
-  }
+  uint _meta_rank;
+  uint _meta_size;
+  uint _block_size;
+  inline void sync() const { _sync_tile(_size, _block_size); }
   inline uint size() const { return _size; }
   inline uint thread_rank() const { return _rank; }
+  inline uint meta_group_rank() const { return _meta_rank; }
+  inline uint meta_group_size() const { return _meta_size; }
 };
 struct thread_block {
   uint _size;
   uint _rank;
-  inline operator thread_group() const { return thread_group{_size, _rank}; }
+  uint3 _dim;
+  uint3 _tid;
+  inline operator thread_group() const { return thread_group{_size, _rank, 0u, 1u, _size}; }
   inline void sync() const {
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
   }
   inline uint size() const { return _size; }
   inline uint thread_rank() const { return _rank; }
+  inline uint3 group_dim() const { return _dim; }
+  inline uint3 thread_index() const { return _tid; }
 };
 template <uint Size>
 struct thread_block_tile {
   uint _rank;
-  inline operator thread_group() const { return thread_group{Size, _rank}; }
-  inline void sync() const {
-    if (Size <= 32u) {
-      simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    } else {
-      threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    }
+  uint _meta_rank;
+  uint _meta_size;
+  uint _block_size;
+  inline operator thread_group() const {
+    return thread_group{Size, _rank, _meta_rank, _meta_size, _block_size};
   }
+  inline void sync() const { _sync_tile(Size, _block_size); }
   inline constexpr uint size() const { return Size; }
   inline uint thread_rank() const { return _rank; }
-  template <typename T> inline T shfl(T var, int src) const { return simd_shuffle(var, static_cast<ushort>(src)); }
+  inline uint meta_group_rank() const { return _meta_rank; }
+  inline uint meta_group_size() const { return _meta_size; }
+  template <typename T> inline T shfl(T var, int src) const {
+    if (Size < 32u && (Size & (Size - 1u)) == 0u) {
+      uint base = (_meta_rank * Size) & 31u;
+      uint lane = base + (static_cast<uint>(src) & (Size - 1u));
+      return simd_shuffle(var, static_cast<ushort>(lane));
+    }
+    return simd_shuffle(var, static_cast<ushort>(src));
+  }
   template <typename T> inline T shfl_down(T var, uint delta) const { return simd_shuffle_down(var, static_cast<ushort>(delta)); }
   template <typename T> inline T shfl_up(T var, uint delta) const { return simd_shuffle_up(var, static_cast<ushort>(delta)); }
   template <typename T> inline T shfl_xor(T var, int mask) const { return simd_shuffle_xor(var, static_cast<ushort>(mask)); }
@@ -152,13 +179,21 @@ struct thread_block_tile {
   inline int any(int pred) const { return simd_any(pred != 0) ? 1 : 0; }
   inline int all(int pred) const { return simd_all(pred != 0) ? 1 : 0; }
 };
-inline thread_block this_thread_block() { return thread_block{1024u, 0u}; }
+inline thread_block this_thread_block(uint3 _tpt, uint3 _tid) {
+  uint _sz = _tpt.x * _tpt.y * _tpt.z;
+  uint _rk = (_tid.z * _tpt.y + _tid.y) * _tpt.x + _tid.x;
+  return thread_block{_sz, _rk, _tpt, _tid};
+}
 inline thread_group tiled_partition(thread_group parent, uint tile_size) {
-  return thread_group{tile_size, parent._rank % (tile_size > 0u ? tile_size : 1u)};
+  uint s = tile_size > 0u ? tile_size : 1u;
+  return thread_group{s, parent._rank % s, parent._rank / s, (parent._size + s - 1u) / s,
+                      parent._block_size};
 }
 template <uint Size>
 inline thread_block_tile<Size> tiled_partition(thread_group parent) {
-  return thread_block_tile<Size>{parent._rank % (Size > 0u ? Size : 1u)};
+  constexpr uint s = Size > 0u ? Size : 1u;
+  return thread_block_tile<Size>{parent._rank % s, parent._rank / s, (parent._size + s - 1u) / s,
+                                 parent._block_size};
 }
 inline void sync(thread_block) {
   threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
@@ -532,6 +567,14 @@ std::string EmitMslModule(const Module& module) {
     msl += "#include <metal_simdgroup_matrix>\n";
   }
   msl += "using namespace metal;\n\n";
+  for (const std::string& w : module.warnings) {
+    msl += "// WARNING: ";
+    msl += w;
+    msl.push_back('\n');
+  }
+  if (!module.warnings.empty()) {
+    msl.push_back('\n');
+  }
   if (ModuleUsesFp64(module)) {
     msl += GetMudaFp64MslPreamble(module.fp64_policy);
     msl.push_back('\n');
@@ -604,6 +647,14 @@ std::string EmitMslKernel(const Module& module, const KernelFunction& kernel) {
     msl += "#include <metal_simdgroup_matrix>\n";
   }
   msl += "using namespace metal;\n\n";
+  for (const std::string& w : module.warnings) {
+    msl += "// WARNING: ";
+    msl += w;
+    msl.push_back('\n');
+  }
+  if (!module.warnings.empty()) {
+    msl.push_back('\n');
+  }
   if (KernelUsesFp64(kernel) || ModuleUsesFp64(module)) {
     msl += GetMudaFp64MslPreamble(module.fp64_policy);
     msl.push_back('\n');

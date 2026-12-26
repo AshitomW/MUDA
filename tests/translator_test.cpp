@@ -594,12 +594,24 @@ __global__ void adv_kernel(const float* in, float* out, ushort* words) {
         "rint(",
         "saturate(",
         "floor(",
+        "cooperative_groups::this_thread_block(threads_per_threadgroup, thread_position_in_threadgroup)",
+        "threads_per_threadgroup [[threads_per_threadgroup]]",
+        "_sync_tile(",
+        "atomic_thread_fence(",
     };
     for (const char* needle : must_have) {
       if (adv_tr.msl.find(needle) == std::string::npos) {
         std::cerr << "advanced MSL missing '" << needle << "':\n" << adv_tr.msl << "\n";
         return 1;
       }
+    }
+    if (adv_tr.msl.find("thread_block{1024u, 0u}") != std::string::npos) {
+      std::cerr << "MSL must not hardcode thread_block{1024u, 0u}:\n" << adv_tr.msl << "\n";
+      return 1;
+    }
+    if (adv_tr.warnings.empty()) {
+      std::cerr << "expected sub-32 tiled_partition warning in adv_tr.warnings\n";
+      return 1;
     }
     if (adv_tr.msl.find("host_only_stub.h") != std::string::npos ||
         adv_tr.msl.find("dev_math_helper.h") != std::string::npos) {
