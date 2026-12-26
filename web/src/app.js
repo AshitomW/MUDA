@@ -208,12 +208,19 @@ class PlaygroundApp {
       this.inspector.render(null);
 
       if (this.el.diagnosticsContainer) {
+        const esc = (s) => String(s || "").replace(/[&<>"']/g, (c) => (
+          { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]
+        ));
+        const detailHtml = result.detail
+          ? `<p class="diag-detail">${esc(result.detail)}</p>`
+          : "";
         this.el.diagnosticsContainer.innerHTML = `
           <div class="diag-banner diag-error">
             <div class="diag-icon">✕</div>
             <div class="diag-body">
-              <strong>Translation Error [${result.diagnostic_id || "ERR"}]</strong>
-              <p class="diag-msg">${result.error || "Syntax or lowering error"}</p>
+              <strong>Translation Error [${esc(result.diagnostic_id || "ERR")}]</strong>
+              <p class="diag-msg">${esc(result.error || "Syntax or lowering error")}</p>
+              ${detailHtml}
             </div>
           </div>
         `;

@@ -40,15 +40,19 @@ void RemoveIdentifier(std::string& text, std::string_view identifier);
 struct ParsedParameter {
   DiagnosticCode code = DiagnosticCode::kOk;
   KernelParameter parameter;
+  std::string detail;
 };
 
 [[deprecated("Replaced by Clang LibTooling frontend; enable with -DMUDA_ENABLE_LEGACY_COMPILER=ON")]]
-[[nodiscard]] ParsedParameter ParseParameter(std::string_view text, std::size_t index,
-                                             Fp64Policy fp64_policy = Fp64Policy::kOff);
+[[nodiscard]] ParsedParameter ParseParameter(
+    std::string_view text, std::size_t index, Fp64Policy fp64_policy = Fp64Policy::kOff,
+    bool is_device_fn = false, std::span<const std::string> template_type_names = {},
+    std::string* out_detail = nullptr);
 [[deprecated("Replaced by Clang LibTooling frontend; enable with -DMUDA_ENABLE_LEGACY_COMPILER=ON")]]
-[[nodiscard]] DiagnosticCode ParseParameterList(std::string_view parameter_list,
-                                                std::vector<KernelParameter>* out_params,
-                                                Fp64Policy fp64_policy = Fp64Policy::kOff);
+[[nodiscard]] DiagnosticCode ParseParameterList(
+    std::string_view parameter_list, std::vector<KernelParameter>* out_params,
+    Fp64Policy fp64_policy = Fp64Policy::kOff, bool is_device_fn = false,
+    std::span<const std::string> template_type_names = {}, std::string* out_detail = nullptr);
 
 enum class QualifierKind : std::uint8_t {
   kGlobal,
@@ -57,6 +61,8 @@ enum class QualifierKind : std::uint8_t {
 
 struct RawFunctionSlice {
   QualifierKind kind = QualifierKind::kGlobal;
+  std::string template_params;
+  std::vector<std::string> template_type_names;
   std::string return_type;
   std::string name;
   std::string_view parameter_list;
@@ -68,11 +74,18 @@ struct RawFunctionSlice {
     std::string_view source, std::vector<RawFunctionSlice>* out_functions);
 
 void ExtractIncludes(std::string_view source, std::vector<std::string>* out_includes);
+void ExtractMacros(std::string_view source, std::vector<std::string>* out_macros);
+void ExtractCooperativeGroupsInfo(std::string_view source, bool* out_uses_cg,
+                                  std::vector<std::string>* out_aliases);
+[[nodiscard]] DiagnosticCode ExtractConstantGlobals(
+    std::string_view source, std::vector<std::string>* out_const_decls,
+    std::vector<mmir::MutableConstantBinding>* out_mutable_consts,
+    Fp64Policy fp64_policy = Fp64Policy::kOff, std::string* out_detail = nullptr);
 
 [[deprecated("Replaced by Clang LibTooling frontend; enable with -DMUDA_ENABLE_LEGACY_COMPILER=ON")]]
 [[nodiscard]] DiagnosticCode ExtractSharedMemoryAndLowerBody(
     std::string_view raw_body, std::vector<mmir::SharedAllocation>* out_shared,
     std::string* out_lowered_body, std::span<const KernelParameter> parameters = {},
-    Fp64Policy fp64_policy = Fp64Policy::kOff);
+    Fp64Policy fp64_policy = Fp64Policy::kOff, std::string* out_detail = nullptr);
 
 }  // namespace muda::compiler

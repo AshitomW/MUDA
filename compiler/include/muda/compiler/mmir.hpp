@@ -53,6 +53,7 @@ struct MutableConstantBinding {
 struct DeviceFunction {
   std::string name;
   std::string template_base_name;
+  std::string explicit_template_params;
   std::vector<std::string> template_prologue;
   DataType return_type = {ScalarType::kFloat32, VectorWidth::k1};
   std::string custom_return_type;
@@ -69,6 +70,7 @@ struct KernelFunction {
   std::string name;
   std::string msl_name;
   std::string template_base_name;
+  std::string explicit_template_params;
   std::vector<std::string> template_prologue;
   std::vector<KernelParameter> parameters;
   std::vector<MutableConstantBinding> mutable_constants;

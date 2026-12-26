@@ -27,6 +27,7 @@ emscripten::val SerializeResult(const compiler::TranslationResult& result) {
   obj.set("code", static_cast<int>(result.code));
   obj.set("diagnostic_id", std::string(result.diagnostic_id()));
   obj.set("error", std::string(result.error()));
+  obj.set("detail", result.detail);
   obj.set("msl", result.msl);
 
   emscripten::val kernels = emscripten::val::array();

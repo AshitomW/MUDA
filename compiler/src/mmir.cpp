@@ -188,14 +188,20 @@ void EmitDeviceFunctionOverload(const DeviceFunction& fn, std::string_view ref_s
       ++ptr_template_count;
     }
   }
-  if (ptr_template_count > 0) {
+  if (!fn.explicit_template_params.empty() || ptr_template_count > 0) {
     *out += "template <";
+    bool need_comma = false;
+    if (!fn.explicit_template_params.empty()) {
+      *out += fn.explicit_template_params;
+      need_comma = true;
+    }
     for (std::size_t t = 0; t < ptr_template_count; ++t) {
-      if (t > 0) {
+      if (need_comma) {
         *out += ", ";
       }
       *out += "typename _MudaPtr";
       *out += std::to_string(t);
+      need_comma = true;
     }
     *out += ">\n";
   }
@@ -318,6 +324,11 @@ void EmitDeviceFunctionMsl(const DeviceFunction& fn, std::string* out) {
 
 void EmitKernelFunctionMsl(const KernelFunction& kernel, std::string* out) {
   const std::string& emitted_name = kernel.msl_name.empty() ? kernel.name : kernel.msl_name;
+  if (!kernel.explicit_template_params.empty()) {
+    *out += "template <";
+    *out += kernel.explicit_template_params;
+    *out += ">\n";
+  }
   *out += "kernel void ";
   *out += emitted_name;
   *out += "(\n";

@@ -159,21 +159,170 @@ void RemoveIdentifier(std::string& text, std::string_view identifier) {
   }
 }
 
-ParsedParameter ParseParameter(std::string_view text, std::size_t index, Fp64Policy fp64_policy) {
+namespace {
+
+std::size_t SkipNonCode(std::string_view text, std::size_t index) noexcept {
+  if (index >= text.size()) {
+    return index;
+  }
+  const char ch = text[index];
+  const char next = (index + 1 < text.size()) ? text[index + 1] : '\0';
+  if (ch == '/' && next == '/') {
+    const std::size_t nl = text.find('\n', index + 2);
+    return (nl == std::string_view::npos) ? text.size() : nl + 1;
+  }
+  if (ch == '/' && next == '*') {
+    const std::size_t end_c = text.find("*/", index + 2);
+    return (end_c == std::string_view::npos) ? text.size() : end_c + 2;
+  }
+  if (ch == '"' || ch == '\'') {
+    const char quote = ch;
+    std::size_t cur = index + 1;
+    while (cur < text.size()) {
+      const char c = text[cur++];
+      if (c == '\\' && cur < text.size()) {
+        ++cur;
+        continue;
+      }
+      if (c == quote) {
+        break;
+      }
+    }
+    return cur;
+  }
+  return index;
+}
+
+bool IsValidCustomTypeName(std::string_view name) noexcept {
+  if (name.empty() || (!IsIdentifierStart(name.front()) && name.front() != ':')) {
+    return false;
+  }
+  for (char ch : name) {
+    if (!IsIdentifierChar(ch) && ch != ':' && ch != '<' && ch != '>' && ch != ',' && !IsSpace(ch)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string NormalizeCooperativeGroupType(std::string_view spelling) {
+  const std::size_t colon = spelling.rfind("::");
+  if (colon != std::string_view::npos) {
+    const std::string_view tail = spelling.substr(colon + 2);
+    if (tail == "thread_block" || tail == "thread_group" ||
+        tail.starts_with("thread_block_tile")) {
+      return "cooperative_groups::" + std::string(tail);
+    }
+  } else if (spelling == "thread_block" || spelling == "thread_group" ||
+             spelling.starts_with("thread_block_tile")) {
+    return "cooperative_groups::" + std::string(spelling);
+  }
+  return {};
+}
+
+bool ContainsTemplateTypeName(std::string_view type_name,
+                              std::span<const std::string> template_type_names) noexcept {
+  for (const std::string& tname : template_type_names) {
+    if (type_name == tname) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ParseTemplateTypeNames(std::string_view template_params,
+                            std::vector<std::string>* out_names) {
+  if (out_names == nullptr) {
+    return;
+  }
+  const std::vector<std::string_view> parts = SplitParameters(template_params);
+  for (std::string_view part : parts) {
+    std::string_view trimmed = Trim(part);
+    const std::size_t eq = trimmed.find('=');
+    if (eq != std::string_view::npos) {
+      trimmed = Trim(trimmed.substr(0, eq));
+    }
+    std::size_t pos = 0;
+    while (pos < trimmed.size() && IsSpace(trimmed[pos])) {
+      ++pos;
+    }
+    const std::size_t kw_start = pos;
+    while (pos < trimmed.size() && IsIdentifierChar(trimmed[pos])) {
+      ++pos;
+    }
+    const std::string_view kw = trimmed.substr(kw_start, pos - kw_start);
+    if (kw != "typename" && kw != "class") {
+      continue;
+    }
+    while (pos < trimmed.size() && (IsSpace(trimmed[pos]) || trimmed[pos] == '.')) {
+      ++pos;
+    }
+    const std::size_t id_start = pos;
+    while (pos < trimmed.size() && IsIdentifierChar(trimmed[pos])) {
+      ++pos;
+    }
+    if (pos > id_start) {
+      out_names->emplace_back(trimmed.substr(id_start, pos - id_start));
+    }
+  }
+}
+
+std::string NormalizeMslConstantType(std::string_view raw_type, Fp64Policy fp64_policy,
+                                     bool* out_fp64_err) {
+  std::string cleaned = NormalizeSpace(raw_type);
+  RemoveIdentifier(cleaned, "__constant__");
+  RemoveIdentifier(cleaned, "static");
+  RemoveIdentifier(cleaned, "const");
+  RemoveIdentifier(cleaned, "volatile");
+  RemoveIdentifier(cleaned, "constexpr");
+  cleaned = NormalizeSpace(cleaned);
+  if (const auto dt = ResolveCudaType(cleaned)) {
+    if (dt->scalar == ScalarType::kFloat64 && fp64_policy == Fp64Policy::kOff) {
+      if (out_fp64_err != nullptr) {
+        *out_fp64_err = true;
+      }
+      return {};
+    }
+    return std::string(MslTypeName(*dt));
+  }
+  if (IsValidCustomTypeName(cleaned)) {
+    return cleaned;
+  }
+  return {};
+}
+
+}  // namespace
+
+ParsedParameter ParseParameter(std::string_view text, std::size_t index, Fp64Policy fp64_policy,
+                               bool is_device_fn, std::span<const std::string> template_type_names,
+                               std::string* out_detail) {
+  const auto fail = [&](DiagnosticCode code, std::string msg) -> ParsedParameter {
+    if (out_detail != nullptr && out_detail->empty()) {
+      *out_detail = msg;
+    }
+    return {.code = code, .parameter = {}, .detail = std::move(msg)};
+  };
+
   const std::string normalized = NormalizeSpace(text);
   if (normalized.empty()) {
-    return {.code = DiagnosticCode::kEmptyKernelParameter, .parameter = {}};
+    return fail(DiagnosticCode::kEmptyKernelParameter, "empty parameter");
   }
   if (normalized.find("(*") != std::string::npos) {
-    return {.code = DiagnosticCode::kFunctionPointerUnsupported, .parameter = {}};
+    return fail(DiagnosticCode::kFunctionPointerUnsupported,
+                "function pointer parameter: " + normalized);
   }
 
+  const std::size_t bracket_pos = normalized.find('[');
+  const std::size_t eq_pos = normalized.find('=');
+  const bool is_array =
+      bracket_pos != std::string::npos && (eq_pos == std::string::npos || bracket_pos < eq_pos);
+
   std::size_t declaration_end = normalized.size();
-  for (std::size_t position = 0; position < normalized.size(); ++position) {
-    if (normalized[position] == '[' || normalized[position] == '=') {
-      declaration_end = position;
-      break;
-    }
+  if (bracket_pos != std::string::npos && bracket_pos < declaration_end) {
+    declaration_end = bracket_pos;
+  }
+  if (eq_pos != std::string::npos && eq_pos < declaration_end) {
+    declaration_end = eq_pos;
   }
 
   const std::string declaration =
@@ -187,7 +336,7 @@ ParsedParameter ParseParameter(std::string_view text, std::size_t index, Fp64Pol
     --name_start;
   }
   if (name_start == name_end) {
-    return {DiagnosticCode::kMissingParameterName, {}};
+    return fail(DiagnosticCode::kMissingParameterName, "missing parameter name in: " + normalized);
   }
 
   KernelParameter parameter;
@@ -195,45 +344,86 @@ ParsedParameter ParseParameter(std::string_view text, std::size_t index, Fp64Pol
   parameter.buffer_index = index;
 
   std::string type_spelling = declaration.substr(0, name_start);
-  const bool is_pointer = type_spelling.find('*') != std::string::npos;
+  const bool is_pointer = is_array || (type_spelling.find('*') != std::string::npos);
+  const bool is_reference = !is_pointer && (type_spelling.find('&') != std::string::npos);
   const bool is_const = type_spelling.find("const") != std::string::npos;
 
+  parameter.is_reference = is_reference;
   parameter.binding_kind =
       is_pointer ? ParameterBindingKind::kBufferPointer : ParameterBindingKind::kConstantValue;
-  parameter.address_space = is_pointer ? AddressSpace::kDevice : AddressSpace::kConstant;
-  parameter.access =
-      (!is_pointer || is_const) ? AccessQualifier::kReadOnly : AccessQualifier::kReadWrite;
+  if (is_pointer) {
+    parameter.address_space = AddressSpace::kDevice;
+    parameter.access = is_const ? AccessQualifier::kReadOnly : AccessQualifier::kReadWrite;
+  } else if (is_reference) {
+    parameter.address_space = AddressSpace::kThread;
+    parameter.access = is_const ? AccessQualifier::kReadOnly : AccessQualifier::kReadWrite;
+  } else {
+    parameter.address_space = AddressSpace::kConstant;
+    parameter.access = AccessQualifier::kReadOnly;
+  }
 
   type_spelling.erase(std::remove(type_spelling.begin(), type_spelling.end(), '*'),
+                      type_spelling.end());
+  type_spelling.erase(std::remove(type_spelling.begin(), type_spelling.end(), '&'),
                       type_spelling.end());
   RemoveIdentifier(type_spelling, "const");
   RemoveIdentifier(type_spelling, "volatile");
   RemoveIdentifier(type_spelling, "__restrict__");
   RemoveIdentifier(type_spelling, "__restrict");
   RemoveIdentifier(type_spelling, "restrict");
+  RemoveIdentifier(type_spelling, "struct");
+  RemoveIdentifier(type_spelling, "class");
+  RemoveIdentifier(type_spelling, "enum");
 
-  const std::optional<DataType> resolved_type = ResolveCudaType(NormalizeSpace(type_spelling));
-  if (!resolved_type.has_value()) {
-    return {DiagnosticCode::kUnsupportedParameterType, {}};
+  const std::string clean_type = NormalizeSpace(type_spelling);
+  if (const std::optional<DataType> resolved_type = ResolveCudaType(clean_type)) {
+    if (resolved_type->scalar == ScalarType::kFloat64 && fp64_policy == Fp64Policy::kOff) {
+      return fail(DiagnosticCode::kNativeFp64Unsupported,
+                  "double parameter '" + parameter.name + "' requires --muda-fp64");
+    }
+    parameter.type = *resolved_type;
+    return {DiagnosticCode::kOk, std::move(parameter), {}};
   }
-  if (resolved_type->scalar == ScalarType::kFloat64 && fp64_policy == Fp64Policy::kOff) {
-    return {DiagnosticCode::kNativeFp64Unsupported, {}};
-  }
-  parameter.type = *resolved_type;
 
-  return {DiagnosticCode::kOk, std::move(parameter)};
+  const std::string cg_type = NormalizeCooperativeGroupType(clean_type);
+  if (!cg_type.empty()) {
+    parameter.custom_type_name = cg_type;
+    parameter.custom_byte_size = 8u;
+    return {DiagnosticCode::kOk, std::move(parameter), {}};
+  }
+
+  if (ContainsTemplateTypeName(clean_type, template_type_names) ||
+      (is_device_fn && IsValidCustomTypeName(clean_type)) ||
+      IsValidCustomTypeName(clean_type)) {
+    if (clean_type.empty()) {
+      return fail(DiagnosticCode::kUnsupportedParameterType,
+                  "unsupported parameter type in: " + normalized);
+    }
+    parameter.custom_type_name = clean_type;
+    if (!is_pointer && !is_reference) {
+      parameter.custom_byte_size = 4u;
+    }
+    return {DiagnosticCode::kOk, std::move(parameter), {}};
+  }
+
+  return fail(DiagnosticCode::kUnsupportedParameterType,
+              "unsupported parameter type '" + clean_type + "' for '" + parameter.name + "'");
 }
 
 DiagnosticCode ParseParameterList(std::string_view parameter_list,
                                   std::vector<KernelParameter>* out_params,
-                                  Fp64Policy fp64_policy) {
+                                  Fp64Policy fp64_policy, bool is_device_fn,
+                                  std::span<const std::string> template_type_names,
+                                  std::string* out_detail) {
   if (out_params == nullptr) {
     return DiagnosticCode::kEmptyKernelParameter;
   }
   out_params->clear();
   const std::vector<std::string_view> slices = SplitParameters(parameter_list);
   for (std::size_t index = 0; index < slices.size(); ++index) {
-    ParsedParameter parsed = ParseParameter(slices[index], index, fp64_policy);
+    ParsedParameter parsed =
+        ParseParameter(slices[index], index, fp64_policy, is_device_fn, template_type_names,
+                       out_detail);
     if (parsed.code != DiagnosticCode::kOk) {
       return parsed.code;
     }
@@ -276,19 +466,22 @@ DiagnosticCode ParseSharedMemoryDecl(std::string_view decl_text, bool is_extern,
   }
 
   const std::string type_str = NormalizeSpace(type_and_name.substr(0, name_start));
-  const std::optional<DataType> elem_type = ResolveCudaType(type_str);
-  if (!elem_type.has_value()) {
-    return DiagnosticCode::kUnsupportedParameterType;
-  }
-  if (elem_type->scalar == ScalarType::kFloat64 && fp64_policy == Fp64Policy::kOff) {
-    return DiagnosticCode::kNativeFp64Unsupported;
-  }
-
   out_alloc->name = std::string(type_and_name.substr(name_start, name_end - name_start));
-  out_alloc->element_type = *elem_type;
   out_alloc->count_expression = std::string(count_expr);
   out_alloc->is_dynamic = is_extern;
-  return DiagnosticCode::kOk;
+
+  if (const std::optional<DataType> elem_type = ResolveCudaType(type_str)) {
+    if (elem_type->scalar == ScalarType::kFloat64 && fp64_policy == Fp64Policy::kOff) {
+      return DiagnosticCode::kNativeFp64Unsupported;
+    }
+    out_alloc->element_type = *elem_type;
+    return DiagnosticCode::kOk;
+  }
+  if (IsValidCustomTypeName(type_str)) {
+    out_alloc->custom_type_name = type_str;
+    return DiagnosticCode::kOk;
+  }
+  return DiagnosticCode::kUnsupportedParameterType;
 }
 
 void CleanReturnType(std::string& return_type) {
@@ -299,6 +492,7 @@ void CleanReturnType(std::string& return_type) {
   RemoveIdentifier(return_type, "inline");
   RemoveIdentifier(return_type, "static");
   RemoveIdentifier(return_type, "constexpr");
+  return_type = NormalizeSpace(return_type);
 }
 
 std::string LowerExpression(std::string_view expr) {
@@ -341,6 +535,59 @@ std::string LowerExpression(std::string_view expr) {
     if (word == "__half2") {
       result.append("half2");
       continue;
+    }
+    if ((word == "__ldg" || word == "__fdividef" || word == "__frcp_rn" || word == "__mul24" ||
+         word == "__umul24" || word == "expm1f" || word == "log1pf" || word == "hypotf" ||
+         word == "sincosf") &&
+        next < expr.size() && expr[next] == '(') {
+      const std::size_t close = FindMatching(expr, next, '(', ')');
+      if (close != std::string_view::npos) {
+        const std::vector<std::string_view> args =
+            SplitParameters(expr.substr(next + 1, close - next - 1));
+        if (word == "__ldg" && !args.empty()) {
+          result.append("(*(" + LowerExpression(args[0]) + "))");
+          i = close + 1;
+          continue;
+        }
+        if (word == "__fdividef" && args.size() >= 2) {
+          result.append("((" + LowerExpression(args[0]) + ") / (" + LowerExpression(args[1]) + "))");
+          i = close + 1;
+          continue;
+        }
+        if (word == "__frcp_rn" && !args.empty()) {
+          result.append("(1.0f / (" + LowerExpression(args[0]) + "))");
+          i = close + 1;
+          continue;
+        }
+        if ((word == "__mul24" || word == "__umul24") && args.size() >= 2) {
+          result.append("((" + LowerExpression(args[0]) + ") * (" + LowerExpression(args[1]) + "))");
+          i = close + 1;
+          continue;
+        }
+        if (word == "expm1f" && !args.empty()) {
+          result.append("(exp(" + LowerExpression(args[0]) + ") - 1.0f)");
+          i = close + 1;
+          continue;
+        }
+        if (word == "log1pf" && !args.empty()) {
+          result.append("log(1.0f + (" + LowerExpression(args[0]) + "))");
+          i = close + 1;
+          continue;
+        }
+        if (word == "hypotf" && args.size() >= 2) {
+          result.append("length(float2(" + LowerExpression(args[0]) + ", " +
+                        LowerExpression(args[1]) + "))");
+          i = close + 1;
+          continue;
+        }
+        if (word == "sincosf" && args.size() >= 3) {
+          result.append("([&](float __x, auto __s, auto __c) { *__s = sin(__x); *__c = cos(__x); }(" +
+                        LowerExpression(args[0]) + ", " + LowerExpression(args[1]) + ", " +
+                        LowerExpression(args[2]) + "))");
+          i = close + 1;
+          continue;
+        }
+      }
     }
     const std::string_view math_rep = MathIntrinsicReplacement(word);
     if (!math_rep.empty() && next < expr.size() && expr[next] == '(') {
@@ -437,12 +684,18 @@ DiagnosticCode ExtractSharedMemoryAndLowerBody(std::string_view raw_body,
                                                std::vector<mmir::SharedAllocation>* out_shared,
                                                std::string* out_lowered_body,
                                                std::span<const KernelParameter> parameters,
-                                               Fp64Policy fp64_policy) {
+                                               Fp64Policy fp64_policy, std::string* out_detail) {
   std::string body_without_shared;
   body_without_shared.reserve(raw_body.size());
 
   std::size_t cursor = 0;
   while (cursor < raw_body.size()) {
+    const std::size_t skipped = SkipNonCode(raw_body, cursor);
+    if (skipped > cursor) {
+      body_without_shared.append(raw_body.substr(cursor, skipped - cursor));
+      cursor = skipped;
+      continue;
+    }
     if (IsIdentifierStart(raw_body[cursor])) {
       const std::size_t word_start = cursor;
       std::size_t word_end = cursor + 1;
@@ -467,20 +720,55 @@ DiagnosticCode ExtractSharedMemoryAndLowerBody(std::string_view raw_body,
       }
 
       if (first_word == "__shared__" || is_extern_shared) {
-        if (out_shared == nullptr)
+        if (out_shared == nullptr) {
+          if (out_detail != nullptr) {
+            *out_detail = "__shared__ declaration not permitted in this scope";
+          }
           return DiagnosticCode::kUnsupportedConstruct;
+        }
         const std::size_t semi = raw_body.find(';', after_shared);
-        if (semi == std::string_view::npos)
+        if (semi == std::string_view::npos) {
+          if (out_detail != nullptr) {
+            *out_detail = "unterminated __shared__ declaration";
+          }
           return DiagnosticCode::kInvalidSharedMemoryDeclaration;
+        }
 
-        mmir::SharedAllocation alloc;
-        const auto diag =
-            ParseSharedMemoryDecl(Trim(raw_body.substr(after_shared, semi - after_shared)),
-                                  is_extern_shared, &alloc, fp64_policy);
-        if (diag != DiagnosticCode::kOk)
-          return diag;
+        const std::string_view decl_chunk = Trim(raw_body.substr(after_shared, semi - after_shared));
+        const std::vector<std::string_view> var_parts = SplitParameters(decl_chunk);
+        if (var_parts.empty()) {
+          return DiagnosticCode::kInvalidSharedMemoryDeclaration;
+        }
+        // Extract shared element type prefix for multi-variable declarations: float a[32], b[32]
+        std::string shared_type_prefix;
+        for (std::size_t vp = 0; vp < var_parts.size(); ++vp) {
+          std::string part_str;
+          const std::string_view part = Trim(var_parts[vp]);
+          if (vp == 0) {
+            part_str = std::string(part);
+            const std::size_t bp = part.find('[');
+            if (bp != std::string_view::npos) {
+              const std::string_view tn = Trim(part.substr(0, bp));
+              std::size_t ne = tn.size();
+              while (ne > 0 && IsSpace(tn[ne - 1])) --ne;
+              std::size_t ns = ne;
+              while (ns > 0 && IsIdentifierChar(tn[ns - 1])) --ns;
+              shared_type_prefix = NormalizeSpace(tn.substr(0, ns));
+            }
+          } else {
+            part_str = shared_type_prefix + " " + std::string(part);
+          }
+          mmir::SharedAllocation alloc;
+          const auto diag = ParseSharedMemoryDecl(part_str, is_extern_shared, &alloc, fp64_policy);
+          if (diag != DiagnosticCode::kOk) {
+            if (out_detail != nullptr) {
+              *out_detail = "invalid __shared__ declaration: " + part_str;
+            }
+            return diag;
+          }
+          out_shared->push_back(std::move(alloc));
+        }
 
-        out_shared->push_back(std::move(alloc));
         cursor = semi + 1;
         continue;
       }
@@ -494,8 +782,17 @@ DiagnosticCode ExtractSharedMemoryAndLowerBody(std::string_view raw_body,
   result.reserve(body.size() + 64);
 
   for (std::size_t index = 0; index < body.size();) {
+    const std::size_t skipped = SkipNonCode(body, index);
+    if (skipped > index) {
+      result.append(body.substr(index, skipped - index));
+      index = skipped;
+      continue;
+    }
     if (body[index] == '<' && index + 2 < body.size() && body[index + 1] == '<' &&
         body[index + 2] == '<') {
+      if (out_detail != nullptr) {
+        *out_detail = "dynamic parallelism <<<...>>> inside device code is not supported";
+      }
       return DiagnosticCode::kDynamicParallelismUnsupported;
     }
     if (!IsIdentifierStart(body[index])) {
@@ -510,9 +807,11 @@ DiagnosticCode ExtractSharedMemoryAndLowerBody(std::string_view raw_body,
       ++index;
     const std::string_view word = body.substr(start, index - start);
 
-    for (const std::string_view unsupported : kUnsupportedConstructs) {
-      if (word == unsupported)
-        return DiagnosticCode::kUnsupportedConstruct;
+    if (word == "__managed__" || word == "printf") {
+      if (out_detail != nullptr) {
+        *out_detail = "unsupported device construct: " + std::string(word);
+      }
+      return DiagnosticCode::kUnsupportedConstruct;
     }
     if (word == "double" || word == "double2" || word == "double3" || word == "double4") {
       if (fp64_policy == Fp64Policy::kOff) {
@@ -563,6 +862,79 @@ DiagnosticCode ExtractSharedMemoryAndLowerBody(std::string_view raw_body,
         result.append("simdgroup_barrier(mem_flags::mem_none)");
         index = close + 1;
         continue;
+      }
+    }
+
+    if ((word == "__threadfence" || word == "__threadfence_system") && next < body.size() &&
+        body[next] == '(') {
+      const std::size_t close = FindMatching(body, next, '(', ')');
+      if (close != std::string_view::npos) {
+        result.append("threadgroup_barrier(mem_flags::mem_device)");
+        index = close + 1;
+        continue;
+      }
+    }
+
+    if (word == "__threadfence_block" && next < body.size() && body[next] == '(') {
+      const std::size_t close = FindMatching(body, next, '(', ')');
+      if (close != std::string_view::npos) {
+        result.append("threadgroup_barrier(mem_flags::mem_threadgroup)");
+        index = close + 1;
+        continue;
+      }
+    }
+
+    if ((word == "__ldg" || word == "__fdividef" || word == "__frcp_rn" || word == "__mul24" ||
+         word == "__umul24" || word == "expm1f" || word == "log1pf" || word == "hypotf" ||
+         word == "sincosf") &&
+        next < body.size() && body[next] == '(') {
+      const std::size_t close = FindMatching(body, next, '(', ')');
+      if (close != std::string_view::npos) {
+        const std::vector<std::string_view> args =
+            SplitParameters(body.substr(next + 1, close - next - 1));
+        if (word == "__ldg" && !args.empty()) {
+          result.append("(*(" + LowerExpression(args[0]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if (word == "__fdividef" && args.size() >= 2) {
+          result.append("((" + LowerExpression(args[0]) + ") / (" + LowerExpression(args[1]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if (word == "__frcp_rn" && !args.empty()) {
+          result.append("(1.0f / (" + LowerExpression(args[0]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if ((word == "__mul24" || word == "__umul24") && args.size() >= 2) {
+          result.append("((" + LowerExpression(args[0]) + ") * (" + LowerExpression(args[1]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if (word == "expm1f" && !args.empty()) {
+          result.append("(exp(" + LowerExpression(args[0]) + ") - 1.0f)");
+          index = close + 1;
+          continue;
+        }
+        if (word == "log1pf" && !args.empty()) {
+          result.append("log(1.0f + (" + LowerExpression(args[0]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if (word == "hypotf" && args.size() >= 2) {
+          result.append("length(float2(" + LowerExpression(args[0]) + ", " +
+                        LowerExpression(args[1]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if (word == "sincosf" && args.size() >= 3) {
+          result.append("([&](float __x, auto __s, auto __c) { *__s = sin(__x); *__c = cos(__x); }(" +
+                        LowerExpression(args[0]) + ", " + LowerExpression(args[1]) + ", " +
+                        LowerExpression(args[2]) + "))");
+          index = close + 1;
+          continue;
+        }
       }
     }
 
@@ -993,6 +1365,59 @@ DiagnosticCode ExtractSharedMemoryAndLowerBody(std::string_view raw_body,
       result.append("half2");
       continue;
     }
+    if ((word == "__ldg" || word == "__fdividef" || word == "__frcp_rn" || word == "__mul24" ||
+         word == "__umul24" || word == "expm1f" || word == "log1pf" || word == "hypotf" ||
+         word == "sincosf") &&
+        next < body.size() && body[next] == '(') {
+      const std::size_t close = FindMatching(body, next, '(', ')');
+      if (close != std::string_view::npos) {
+        const std::vector<std::string_view> args =
+            SplitParameters(body.substr(next + 1, close - next - 1));
+        if (word == "__ldg" && !args.empty()) {
+          result.append("(*(" + LowerExpression(args[0]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if (word == "__fdividef" && args.size() >= 2) {
+          result.append("((" + LowerExpression(args[0]) + ") / (" + LowerExpression(args[1]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if (word == "__frcp_rn" && !args.empty()) {
+          result.append("(1.0f / (" + LowerExpression(args[0]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if ((word == "__mul24" || word == "__umul24") && args.size() >= 2) {
+          result.append("((" + LowerExpression(args[0]) + ") * (" + LowerExpression(args[1]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if (word == "expm1f" && !args.empty()) {
+          result.append("(exp(" + LowerExpression(args[0]) + ") - 1.0f)");
+          index = close + 1;
+          continue;
+        }
+        if (word == "log1pf" && !args.empty()) {
+          result.append("log(1.0f + (" + LowerExpression(args[0]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if (word == "hypotf" && args.size() >= 2) {
+          result.append("length(float2(" + LowerExpression(args[0]) + ", " +
+                        LowerExpression(args[1]) + "))");
+          index = close + 1;
+          continue;
+        }
+        if (word == "sincosf" && args.size() >= 3) {
+          result.append("([&](float __x, auto __s, auto __c) { *__s = sin(__x); *__c = cos(__x); }(" +
+                        LowerExpression(args[0]) + ", " + LowerExpression(args[1]) + ", " +
+                        LowerExpression(args[2]) + "))");
+          index = close + 1;
+          continue;
+        }
+      }
+    }
     const std::string_view math_rep = MathIntrinsicReplacement(word);
     if (!math_rep.empty() && next < body.size() && body[next] == '(') {
       result.append(math_rep);
@@ -1060,16 +1485,70 @@ DiagnosticCode ExtractFunctionsFromSource(std::string_view source,
 
     const std::size_t open = source.find('(', cursor);
     const std::size_t semicolon = source.find(';', cursor);
+    const std::size_t equals = source.find('=', cursor);
     if (open == std::string_view::npos ||
-        (semicolon != std::string_view::npos && semicolon < open)) {
-      if (kind == QualifierKind::kGlobal)
-        return DiagnosticCode::kMalformedKernelDeclaration;
-      return DiagnosticCode::kUnsupportedConstruct;
+        (semicolon != std::string_view::npos && semicolon < open) ||
+        (equals != std::string_view::npos && equals < open)) {
+      continue;
     }
 
     const std::size_t close = FindMatching(source, open, '(', ')');
     if (close == std::string_view::npos)
       return DiagnosticCode::kUnterminatedParameterList;
+
+    // Look backward across modifiers for an optional `template <...>` clause.
+    std::string template_params;
+    std::vector<std::string> template_type_names;
+    {
+      std::size_t back = word_start;
+      while (back > 0) {
+        while (back > 0 && IsSpace(source[back - 1])) {
+          --back;
+        }
+        if (back > 0 && source[back - 1] == '>') {
+          // Find matching '<' scanning backward with depth.
+          int depth = 0;
+          std::size_t lt = back;
+          while (lt > 0) {
+            --lt;
+            if (source[lt] == '>') {
+              ++depth;
+            } else if (source[lt] == '<') {
+              --depth;
+              if (depth == 0) {
+                break;
+              }
+            }
+          }
+          if (depth == 0) {
+            std::size_t kw_end = lt;
+            while (kw_end > 0 && IsSpace(source[kw_end - 1])) {
+              --kw_end;
+            }
+            std::size_t kw_start = kw_end;
+            while (kw_start > 0 && IsIdentifierChar(source[kw_start - 1])) {
+              --kw_start;
+            }
+            if (source.substr(kw_start, kw_end - kw_start) == "template") {
+              template_params =
+                  NormalizeSpace(source.substr(lt + 1, back - lt - 2));
+              ParseTemplateTypeNames(template_params, &template_type_names);
+            }
+          }
+          break;
+        }
+        std::size_t mod_end = back;
+        while (back > 0 && IsIdentifierChar(source[back - 1])) {
+          --back;
+        }
+        const std::string_view mod = source.substr(back, mod_end - back);
+        if (mod == "inline" || mod == "static" || mod == "__host__" ||
+            mod == "__forceinline__" || mod == "__noinline__") {
+          continue;
+        }
+        break;
+      }
+    }
 
     std::size_t name_end = open;
     while (name_end > cursor && IsSpace(source[name_end - 1]))
@@ -1082,6 +1561,18 @@ DiagnosticCode ExtractFunctionsFromSource(std::string_view source,
 
     std::string return_type = NormalizeSpace(source.substr(cursor, name_start - cursor));
     CleanReturnType(return_type);
+    if (return_type.empty() && word_start > 0) {
+      std::size_t r_end = word_start;
+      while (r_end > 0 && IsSpace(source[r_end - 1])) {
+        --r_end;
+      }
+      std::size_t r_start = r_end;
+      while (r_start > 0 && (IsIdentifierChar(source[r_start - 1]) || source[r_start - 1] == '*')) {
+        --r_start;
+      }
+      return_type = NormalizeSpace(source.substr(r_start, r_end - r_start));
+      CleanReturnType(return_type);
+    }
 
     if (kind == QualifierKind::kGlobal && return_type != "void") {
       return DiagnosticCode::kNonVoidKernelReturn;
@@ -1090,6 +1581,10 @@ DiagnosticCode ExtractFunctionsFromSource(std::string_view source,
     std::size_t body_open = close + 1;
     while (body_open < source.size() && IsSpace(source[body_open]))
       ++body_open;
+    if (body_open < source.size() && source[body_open] == ';') {
+      cursor = body_open + 1;
+      continue;  // forward declaration
+    }
     if (body_open >= source.size() || source[body_open] != '{') {
       return DiagnosticCode::kMissingKernelBody;
     }
@@ -1100,6 +1595,8 @@ DiagnosticCode ExtractFunctionsFromSource(std::string_view source,
 
     out_slices->push_back(RawFunctionSlice{
         .kind = kind,
+        .template_params = std::move(template_params),
+        .template_type_names = std::move(template_type_names),
         .return_type = std::move(return_type),
         .name = std::string(source.substr(name_start, name_end - name_start)),
         .parameter_list = source.substr(open + 1, close - open - 1),
@@ -1109,6 +1606,246 @@ DiagnosticCode ExtractFunctionsFromSource(std::string_view source,
     cursor = body_close + 1;
   }
 
+  return DiagnosticCode::kOk;
+}
+
+void ExtractMacros(std::string_view source, std::vector<std::string>* out_macros) {
+  if (out_macros == nullptr) {
+    return;
+  }
+  std::size_t cursor = 0;
+  bool in_block_comment = false;
+  while (cursor < source.size()) {
+    std::size_t line_end = source.find('\n', cursor);
+    if (line_end == std::string_view::npos) {
+      line_end = source.size();
+    }
+    std::string_view line = source.substr(cursor, line_end - cursor);
+    if (in_block_comment) {
+      const std::size_t end_c = line.find("*/");
+      if (end_c != std::string_view::npos) {
+        in_block_comment = false;
+      }
+      cursor = (line_end < source.size()) ? line_end + 1 : line_end;
+      continue;
+    }
+    std::string_view sv = Trim(line);
+    if (sv.starts_with("/*") && sv.find("*/") == std::string_view::npos) {
+      in_block_comment = true;
+      cursor = (line_end < source.size()) ? line_end + 1 : line_end;
+      continue;
+    }
+    if (sv.starts_with('#')) {
+      std::string_view directive = Trim(sv.substr(1));
+      if (directive.starts_with("define") &&
+          directive.size() > 6 && IsSpace(directive[6])) {
+        std::string full_macro(sv);
+        while (!full_macro.empty() && full_macro.back() == '\\' && line_end < source.size()) {
+          const std::size_t next_start = line_end + 1;
+          line_end = source.find('\n', next_start);
+          if (line_end == std::string_view::npos) {
+            line_end = source.size();
+          }
+          full_macro.push_back('\n');
+          full_macro.append(source.substr(next_start, line_end - next_start));
+        }
+        std::string_view after_def = Trim(directive.substr(6));
+        if (!after_def.starts_with("MUDA_")) {
+          out_macros->push_back(std::move(full_macro));
+        }
+      }
+    }
+    cursor = (line_end < source.size()) ? line_end + 1 : line_end;
+  }
+}
+
+void ExtractCooperativeGroupsInfo(std::string_view source, bool* out_uses_cg,
+                                  std::vector<std::string>* out_aliases) {
+  std::size_t cursor = 0;
+  while (cursor < source.size()) {
+    const std::size_t skipped = SkipNonCode(source, cursor);
+    if (skipped > cursor) {
+      cursor = skipped;
+      continue;
+    }
+    if (!IsIdentifierStart(source[cursor])) {
+      ++cursor;
+      continue;
+    }
+    const std::size_t start = cursor++;
+    while (cursor < source.size() && IsIdentifierChar(source[cursor])) {
+      ++cursor;
+    }
+    const std::string_view word = source.substr(start, cursor - start);
+    if (word == "cooperative_groups") {
+      if (out_uses_cg != nullptr) {
+        *out_uses_cg = true;
+      }
+      continue;
+    }
+    if (word == "namespace" && out_aliases != nullptr) {
+      std::size_t pos = cursor;
+      while (pos < source.size() && IsSpace(source[pos])) {
+        ++pos;
+      }
+      const std::size_t alias_start = pos;
+      while (pos < source.size() && IsIdentifierChar(source[pos])) {
+        ++pos;
+      }
+      const std::string_view alias = source.substr(alias_start, pos - alias_start);
+      while (pos < source.size() && IsSpace(source[pos])) {
+        ++pos;
+      }
+      if (!alias.empty() && pos < source.size() && source[pos] == '=') {
+        ++pos;
+        while (pos < source.size() && IsSpace(source[pos])) {
+          ++pos;
+        }
+        const std::size_t target_start = pos;
+        while (pos < source.size() && IsIdentifierChar(source[pos])) {
+          ++pos;
+        }
+        if (source.substr(target_start, pos - target_start) == "cooperative_groups") {
+          if (out_uses_cg != nullptr) {
+            *out_uses_cg = true;
+          }
+          const std::string alias_str(alias);
+          if (std::find(out_aliases->begin(), out_aliases->end(), alias_str) ==
+              out_aliases->end()) {
+            out_aliases->push_back(alias_str);
+          }
+        }
+      }
+    }
+  }
+}
+
+DiagnosticCode ExtractConstantGlobals(
+    std::string_view source, std::vector<std::string>* out_const_decls,
+    std::vector<mmir::MutableConstantBinding>* out_mutable_consts, Fp64Policy fp64_policy,
+    std::string* out_detail) {
+  const bool has_symbol_api = source.find("cudaMemcpyToSymbol") != std::string_view::npos ||
+                              source.find("cudaGetSymbolAddress") != std::string_view::npos;
+  int brace_depth = 0;
+  std::size_t cursor = 0;
+  while (cursor < source.size()) {
+    const std::size_t skipped = SkipNonCode(source, cursor);
+    if (skipped > cursor) {
+      cursor = skipped;
+      continue;
+    }
+    const char ch = source[cursor];
+    if (ch == '{') {
+      ++brace_depth;
+      ++cursor;
+      continue;
+    }
+    if (ch == '}') {
+      if (brace_depth > 0) {
+        --brace_depth;
+      }
+      ++cursor;
+      continue;
+    }
+    if (brace_depth != 0 || !IsIdentifierStart(ch)) {
+      ++cursor;
+      continue;
+    }
+    const std::size_t word_start = cursor++;
+    while (cursor < source.size() && IsIdentifierChar(source[cursor])) {
+      ++cursor;
+    }
+    if (source.substr(word_start, cursor - word_start) != "__constant__") {
+      continue;
+    }
+    // Scan to ';' at brace depth 0 so `{...}` initializers are kept intact.
+    int init_depth = 0;
+    std::size_t semi = cursor;
+    while (semi < source.size()) {
+      const std::size_t s = SkipNonCode(source, semi);
+      if (s > semi) {
+        semi = s;
+        continue;
+      }
+      if (source[semi] == '{') {
+        ++init_depth;
+      } else if (source[semi] == '}' && init_depth > 0) {
+        --init_depth;
+      } else if (source[semi] == ';' && init_depth == 0) {
+        break;
+      }
+      ++semi;
+    }
+    if (semi >= source.size()) {
+      break;
+    }
+    const std::string_view stmt = Trim(source.substr(cursor, semi - cursor));
+    cursor = semi + 1;
+    if (stmt.empty() || stmt.find('(') != std::string_view::npos) {
+      // Skip function-like or constructor calls unless inside initializer after '='.
+      const std::size_t eq_check = stmt.find('=');
+      if (stmt.empty() || eq_check == std::string_view::npos ||
+          stmt.find('(') < eq_check) {
+        continue;
+      }
+    }
+
+    const std::size_t eq_pos = stmt.find('=');
+    const std::string_view lhs = Trim((eq_pos == std::string_view::npos) ? stmt : stmt.substr(0, eq_pos));
+    const std::string_view rhs = (eq_pos == std::string_view::npos) ? std::string_view{} : Trim(stmt.substr(eq_pos + 1));
+
+    std::size_t bracket = lhs.find('[');
+    const bool is_array = (bracket != std::string_view::npos);
+    const std::string_view array_suffix = is_array ? Trim(lhs.substr(bracket)) : std::string_view{};
+    const std::string_view type_and_name = is_array ? Trim(lhs.substr(0, bracket)) : lhs;
+
+    std::size_t name_end = type_and_name.size();
+    while (name_end > 0 && IsSpace(type_and_name[name_end - 1])) {
+      --name_end;
+    }
+    std::size_t name_start = name_end;
+    while (name_start > 0 && IsIdentifierChar(type_and_name[name_start - 1])) {
+      --name_start;
+    }
+    if (name_start == name_end) {
+      continue;
+    }
+    const std::string name(type_and_name.substr(name_start, name_end - name_start));
+    bool fp64_err = false;
+    const std::string msl_type =
+        NormalizeMslConstantType(type_and_name.substr(0, name_start), fp64_policy, &fp64_err);
+    if (fp64_err) {
+      if (out_detail != nullptr) {
+        *out_detail = "__constant__ double variable '" + name + "' requires --muda-fp64";
+      }
+      return DiagnosticCode::kNativeFp64Unsupported;
+    }
+    if (msl_type.empty()) {
+      continue;
+    }
+
+    const bool has_init = !rhs.empty();
+    const bool is_mutable =
+        !has_init || (has_symbol_api && source.find(name) != std::string_view::npos);
+    if (is_mutable) {
+      if (out_mutable_consts != nullptr) {
+        mmir::MutableConstantBinding mc;
+        mc.name = name;
+        mc.is_array = is_array;
+        if (const auto dt = ResolveCudaType(msl_type)) {
+          mc.element_type = *dt;
+          mc.byte_size = ByteSize(*dt);
+        } else {
+          mc.custom_type_name = msl_type;
+          mc.byte_size = 4u;
+        }
+        out_mutable_consts->push_back(std::move(mc));
+      }
+    } else if (out_const_decls != nullptr) {
+      out_const_decls->push_back("constant " + msl_type + " " + name +
+                                 std::string(array_suffix) + " = " + LowerExpression(rhs) + ";");
+    }
+  }
   return DiagnosticCode::kOk;
 }
 

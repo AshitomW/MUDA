@@ -57,6 +57,37 @@ jobs:
                 process.exit(1);
               }
               console.log("Smoke test passed! Generated MSL length:", res.msl.length);
+              const adv = `
+                #include <cooperative_groups.h>
+                namespace cg = cooperative_groups;
+                #define NUM_THREADS 64
+                __constant__ float kScale[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+                template <class T> __device__ inline void swap_v(T &a, T &b) { T t = a; a = b; b = t; }
+                __device__ void helper(float colors[16], ushort &best, cg::thread_group tile) {
+                  __shared__ float dps[16];
+                  const int tid = threadIdx.x;
+                  dps[tid] = rintf(__saturatef(colors[tid]) * 31.0f);
+                  cg::sync(tile);
+                  ushort a = 1, b = 2;
+                  swap_v(a, b);
+                  best = a + static_cast<ushort>(kScale[tid & 3]);
+                }
+                __global__ void k(const float* in, float* out) {
+                  cg::thread_block cta = cg::this_thread_block();
+                  cg::thread_group tile = cg::tiled_partition(cta, 16);
+                  __shared__ float c[16];
+                  ushort best = 0;
+                  c[threadIdx.x] = in[threadIdx.x];
+                  helper(c, best, tile);
+                  out[threadIdx.x] = c[threadIdx.x] + best;
+                }
+              `;
+              const advRes = mod.translateCuda(adv);
+              if (!advRes.ok) {
+                console.error("Advanced Wasm smoke test failed:", advRes.diagnostic_id, advRes.error, advRes.detail);
+                process.exit(1);
+              }
+              console.log("Advanced smoke test passed! Generated MSL length:", advRes.msl.length);
             });
           '
 
